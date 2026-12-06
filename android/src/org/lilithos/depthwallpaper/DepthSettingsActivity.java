@@ -55,7 +55,7 @@ public final class DepthSettingsActivity extends Activity {
         sub.setPadding(0, dp(6), 0, dp(14));
         root.addView(sub);
 
-        addSlider(root, "3D Depth Strength", DepthWallpaperService.KEY_STRENGTH, 0.032f, 0.0f, 0.080f);
+        addSlider(root, "3D Depth Strength", DepthWallpaperService.KEY_STRENGTH, 0.045f, 0.0f, 0.100f);
         addSlider(root, "Focus Plane (screen glass)", DepthWallpaperService.KEY_FOCUS, 0.55f, 0.0f, 1.0f);
         addSlider(root, "Ambient Drift Speed", DepthWallpaperService.KEY_DRIFT, 0.42f, 0.0f, 1.50f);
 

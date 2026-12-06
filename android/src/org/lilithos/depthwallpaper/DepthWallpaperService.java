@@ -121,14 +121,12 @@ public final class DepthWallpaperService extends WallpaperService {
         private volatile float packStrength = -1f;
         private volatile float packFocus = -1f;
 
-        // Angle-of-view state
+        // Angle-of-view state (gimbal-lock-free gyroscope angular-rate spring integrator)
         private SensorManager sensorManager;
-        private Sensor rotSensor;
+        private Sensor gyroSensor;
         private boolean hasGyro = false;
-        private final float[] rotMat = new float[9];
-        private final float[] orient = new float[3];
-        private float basePitch = Float.NaN;
-        private float baseRoll = Float.NaN;
+        private long lastGyroNs = 0L;
+        private float rawGyroX = 0f, rawGyroY = 0f;
         private volatile float gyroX = 0f, gyroY = 0f;
 
         private volatile float pointerX = 0f, pointerY = 0f;
@@ -156,11 +154,8 @@ public final class DepthWallpaperService extends WallpaperService {
 
             sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
             if (sensorManager != null) {
-                rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
-                if (rotSensor == null) {
-                    rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
-                }
-                hasGyro = (rotSensor != null);
+                gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                hasGyro = (gyroSensor != null);
             }
             Log.i(TAG, "displayId=" + displayId + " hasGyro=" + hasGyro);
         }
@@ -214,11 +209,14 @@ public final class DepthWallpaperService extends WallpaperService {
                 visible = isVisible;
                 lock.notifyAll();
             }
-            if (sensorManager != null && rotSensor != null) {
+            if (sensorManager != null && gyroSensor != null) {
                 if (isVisible) {
-                    basePitch = Float.NaN;
-                    baseRoll = Float.NaN;
-                    sensorManager.registerListener(this, rotSensor, SensorManager.SENSOR_DELAY_GAME);
+                    lastGyroNs = 0L;
+                    rawGyroX = 0f;
+                    rawGyroY = 0f;
+                    gyroX = 0f;
+                    gyroY = 0f;
+                    sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
                 } else {
                     sensorManager.unregisterListener(this);
                 }
@@ -273,25 +271,25 @@ public final class DepthWallpaperService extends WallpaperService {
 
         @Override
         public void onSensorChanged(SensorEvent event) {
-            if (event.sensor.getType() != Sensor.TYPE_GAME_ROTATION_VECTOR
-                    && event.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) {
+            if (event.sensor.getType() != Sensor.TYPE_GYROSCOPE) return;
+            if (lastGyroNs == 0L) {
+                lastGyroNs = event.timestamp;
                 return;
             }
-            SensorManager.getRotationMatrixFromVector(rotMat, event.values);
-            SensorManager.getOrientation(rotMat, orient);
-            float pitch = orient[1];
-            float roll = orient[2];
-            if (Float.isNaN(basePitch)) {
-                basePitch = pitch;
-                baseRoll = roll;
-            }
-            basePitch += (pitch - basePitch) * 0.004f;
-            baseRoll += (roll - baseRoll) * 0.004f;
+            float dt = (event.timestamp - lastGyroNs) * 1e-9f;
+            lastGyroNs = event.timestamp;
+            if (dt <= 0f || dt > 0.25f) return;
 
-            float nx = (roll - baseRoll) / 0.40f;
-            float ny = (pitch - basePitch) / 0.40f;
-            gyroX = Math.max(-1f, Math.min(1f, nx));
-            gyroY = Math.max(-1f, Math.min(1f, ny));
+            // Integrate angular velocity (rad/s) with elastic return-to-center: works at any phone posture, zero gimbal lock.
+            // values[1] = yaw/tilt around vertical Y axis (left/right parallax); values[0] = pitch around X axis (up/down).
+            float decay = (float) Math.exp(-dt * 1.15f);
+            rawGyroX = rawGyroX * decay + event.values[1] * dt * 2.2f;
+            rawGyroY = rawGyroY * decay + event.values[0] * dt * 2.2f;
+            rawGyroX = Math.max(-2.5f, Math.min(2.5f, rawGyroX));
+            rawGyroY = Math.max(-2.5f, Math.min(2.5f, rawGyroY));
+
+            gyroX = (float) Math.tanh(rawGyroX);
+            gyroY = (float) Math.tanh(rawGyroY);
         }
 
         @Override

@@ -48,10 +48,10 @@ public final class DepthMeshRenderer {
             "  float dD = sampleDepth(aUv + vec2(0.0, uTexel.y));\n" +
             "  float grad = max(abs(dR - dL), abs(dD - dU));\n" +
             "  vStretch = smoothstep(0.06, 0.22, grad);\n" +
-            "  float overscan = 1.0 + uStrength * 2.2;\n" +
+            "  float overscan = 1.0 + uStrength * 3.2;\n" +
             "  vec2 ndc = (aUv * 2.0 - 1.0) * vec2(1.0, -1.0);\n" +
             "  float relDepth = d - uFocus;\n" +
-            "  vec2 shift = -uCamera * relDepth * uStrength * 2.4;\n" +
+            "  vec2 shift = -uCamera * relDepth * uStrength * 4.5;\n" +
             "  vec2 pos = (ndc * overscan + shift) * uCoverScale;\n" +
             "  float z = 0.9 - d * 1.8;\n" +
             "  gl_Position = vec4(pos, z, 1.0);\n" +
@@ -136,6 +136,7 @@ public final class DepthMeshRenderer {
         imgH = cBmp.getHeight();
         cBmp.recycle();
 
+        boolean hasDepth = (dBmp != null);
         int newDepth;
         if (dBmp != null) {
             newDepth = uploadBitmap(dBmp);
@@ -148,7 +149,7 @@ public final class DepthMeshRenderer {
         if (texDepth != 0) GLES30.glDeleteTextures(1, new int[]{texDepth}, 0);
         texColor = newColor;
         texDepth = newDepth;
-        Log.i(TAG, "Loaded pack " + colorFile.getName() + " (" + imgW + "x" + imgH + ")");
+        Log.i(TAG, "Loaded pack " + colorFile.getName() + " (" + imgW + "x" + imgH + ") depth=" + (hasDepth ? "16bit-RG8" : "FALLBACK-FLAT"));
         return true;
     }
 
