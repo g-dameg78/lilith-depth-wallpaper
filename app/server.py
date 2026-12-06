@@ -159,6 +159,11 @@ class PhotoLabHandler(BaseHTTPRequestHandler):
         except Exception:
             return None
 
+    def do_HEAD(self):
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)

@@ -4,6 +4,9 @@ out/
 android/build/
 android/*.keystore
 android/*.jks
+android-photolab/build/
+android-photolab/*.keystore
+android-photolab/*.jks
 *.apk
 *.idsig
 .DS_Store

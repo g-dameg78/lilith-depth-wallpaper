@@ -219,6 +219,14 @@
     <button id="btnWide" type="button">Widescreen 16:9 (1080p60 MP4)</button>
   </div>
 
+  <div id="androidSection" style="display:none">
+    <h2>This Device (4D Wallpaper)</h2>
+    <div class="btn-stack">
+      <button id="btnSaveDevice" class="primary" type="button">Save 4D Pack to This Device</button>
+      <button id="btnOpenWallpaper" type="button">Open 4D Wallpaper Settings</button>
+    </div>
+  </div>
+
   <div id="adbSection" style="display:none">
     <h2>Send to Live Wallpaper (ADB)</h2>
     <div class="row">
@@ -562,9 +570,47 @@ $('sceneIndoor').addEventListener('click', () => { sceneMode = 'indoor'; $('scen
 
 // --- Export & Push Actions ---
 function triggerDownload(url, filename) {
+  if (window.LilithAndroid && typeof window.LilithAndroid.downloadMedia === 'function') {
+    const absUrl = new URL(url, window.location.href).href;
+    window.LilithAndroid.downloadMedia(absUrl, filename || '');
+    return;
+  }
   const a = document.createElement('a');
   a.href = url; a.download = filename || ''; document.body.appendChild(a); a.click(); a.remove();
 }
+
+// --- Native Android App Bridge (org.lilithos.photolab) ---
+if (window.LilithAndroid) {
+  $('androidSection').style.display = 'block';
+  $('btnSaveDevice').addEventListener('click', () => {
+    if (!activePack) return;
+    const base = window.location.origin;
+    const colorUrl = `${base}/out/${activePack.color}`;
+    const depthUrl = `${base}/out/${activePack.depth_rg8}`;
+    const metaUrl = `${base}/out/${activePack.name}.parallax.json`;
+    setToast(`Saving ${activePack.name} to device Lilith4D folder...`);
+    window.LilithAndroid.savePackToDevice(activePack.name, colorUrl, depthUrl, metaUrl);
+  });
+  $('btnOpenWallpaper').addEventListener('click', () => {
+    window.LilithAndroid.openWallpaperApp();
+  });
+}
+
+window.__lilithUploadFromAndroid = async function(filename, base64Data, mimeType) {
+  try {
+    const bin = atob(base64Data);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const file = new File([arr], filename || 'gallery_photo.jpg', { type: mimeType || 'image/jpeg' });
+    await uploadAndConvert(file);
+  } catch (e) {
+    setToast('Share import failed: ' + e.message, 'err');
+  }
+};
+
+window.__lilithAndroidToast = function(msg, cls) {
+  setToast(msg, cls || 'ok');
+};
 
 $('btnFb3d').addEventListener('click', async () => {
   if (!activePack) return;
