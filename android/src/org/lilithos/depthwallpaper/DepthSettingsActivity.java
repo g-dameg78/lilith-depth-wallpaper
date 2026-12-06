@@ -150,9 +150,9 @@ public final class DepthSettingsActivity extends Activity {
             packListContainer.addView(empty);
         } else {
             for (String stem : packs) {
-                File dFile = new File(new File(dir, "depth"), stem + ".depth_rg8.png");
+                File dFile = DepthWallpaperService.findDepthFile(dir, stem);
                 boolean isSel = stem.equals(active) || (active.isEmpty() && stem.equals("default"));
-                String label = (isSel ? "★ " : "") + stem + (dFile.isFile() ? "  [16-bit 4D]" : "  [2D]");
+                String label = (isSel ? "★ " : "") + stem + (dFile != null ? "  [16-bit 4D]" : "  [2D]");
                 Button b = makeButton(label, isSel ? "#4F318C" : "#1D1B2C");
                 b.setOnClickListener(v -> {
                     int gen = prefs.getInt(DepthWallpaperService.KEY_RELOAD_GEN, 0) + 1;

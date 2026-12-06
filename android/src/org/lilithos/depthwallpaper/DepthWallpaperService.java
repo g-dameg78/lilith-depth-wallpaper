@@ -43,14 +43,34 @@ public final class DepthWallpaperService extends WallpaperService {
     public static final String KEY_ACTIVE_PACK = "active_pack";
     public static final String KEY_RELOAD_GEN = "reload_gen";
 
+    private static boolean isColorImageName(String low) {
+        if (low.endsWith(".depth.png") || low.endsWith(".depth_rg8.png") || low.endsWith(".depth_preview8.png")) {
+            return false;
+        }
+        return low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg");
+    }
+
+    public static File findDepthFile(File dir, String stem) {
+        if (dir == null || stem == null || stem.isEmpty()) return null;
+        File[] candidates = new File[]{
+                new File(new File(dir, "depth"), stem + ".depth_rg8.png"),
+                new File(dir, stem + ".depth_rg8.png"),
+                new File(new File(dir, "depth"), stem + ".depth.png"),
+                new File(dir, stem + ".depth.png"),
+        };
+        for (File f : candidates) {
+            if (f.isFile() && f.canRead()) return f;
+        }
+        return null;
+    }
+
     private static boolean hasImagePacks(File dir) {
         if (dir == null || !dir.isDirectory() || !dir.canRead()) return false;
         File[] files = dir.listFiles();
         if (files == null) return false;
         for (File f : files) {
             if (!f.isFile() || !f.canRead()) continue;
-            String n = f.getName().toLowerCase();
-            if (n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg")) return true;
+            if (isColorImageName(f.getName().toLowerCase())) return true;
         }
         return false;
     }
@@ -79,8 +99,7 @@ public final class DepthWallpaperService extends WallpaperService {
         for (File f : files) {
             if (!f.isFile()) continue;
             String n = f.getName();
-            String low = n.toLowerCase();
-            if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")) {
+            if (isColorImageName(n.toLowerCase())) {
                 int dot = n.lastIndexOf('.');
                 if (dot > 0) {
                     String stem = n.substring(0, dot);
@@ -339,10 +358,7 @@ public final class DepthWallpaperService extends WallpaperService {
                 Log.i(TAG, "No pack found in " + dir + " for displayId=" + displayId + "; using fallback");
                 return;
             }
-            File depthRg8 = new File(new File(dir, "depth"), chosenStem + ".depth_rg8.png");
-            if (!depthRg8.isFile()) {
-                depthRg8 = new File(new File(dir, "depth"), chosenStem + ".depth.png");
-            }
+            File depthRg8 = findDepthFile(dir, chosenStem);
             renderer.loadPack(chosenColor, depthRg8);
 
             packStrength = -1f;
