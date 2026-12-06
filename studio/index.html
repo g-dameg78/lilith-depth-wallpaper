@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Lilith 4D Angle-of-View Wallpaper Studio</title>
+<style>
+  :root {
+    --bg: #08090e;
+    --panel: rgba(14, 16, 26, 0.84);
+    --border: rgba(168, 132, 255, 0.28);
+    --accent: #b58cff;
+    --text: #ece9f7;
+    --muted: #9b95b2;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    user-select: none;
+  }
+  #gl {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; display: block;
+  }
+  #hud {
+    position: fixed; top: 14px; right: 14px; width: 310px;
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px 16px; box-shadow: 0 16px 40px rgba(0,0,0,0.55);
+    transition: opacity 0.2s, transform 0.2s;
+    z-index: 10;
+  }
+  #hud.hidden { opacity: 0; pointer-events: none; transform: translateY(-8px); }
+  h1 {
+    margin: 0 0 10px; font-size: 14px; letter-spacing: 0.04em;
+    display: flex; justify-content: space-between; align-items: center;
+    color: var(--accent);
+  }
+  .row { margin: 9px 0; }
+  label {
+    display: flex; justify-content: space-between; font-size: 12px;
+    color: var(--muted); margin-bottom: 4px;
+  }
+  label span.val { color: var(--text); font-variant-numeric: tabular-nums; }
+  select, button {
+    width: 100%; background: rgba(255,255,255,0.06); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 9px; font-size: 12px; cursor: pointer;
+  }
+  select option { background: #141624; color: var(--text); }
+  input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }
+  button:hover { background: rgba(181,140,255,0.18); }
+  button.active { background: rgba(181,140,255,0.28); border-color: var(--accent); }
+  #toggleHud {
+    position: fixed; bottom: 12px; right: 14px; z-index: 11;
+    width: auto; padding: 6px 12px; font-size: 11px; opacity: 0.72;
+  }
+  #status {
+    margin-top: 8px; font-size: 11px; color: var(--muted);
+    font-family: ui-monospace, monospace; line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+  <h1>
+    <span>LILITH 4D STUDIO</span>
+    <span id="fps" style="font-size:11px;color:#9b95b2">-- fps</span>
+  </h1>
+
+  <div class="row">
+    <label>Wallpaper</label>
+    <select id="wallSelect">
+      <option value="aine-4k">Aine 4K (Goddess)</option>
+      <option value="hecate-storm-4k">Hekate Storm 4K</option>
+    </select>
+  </div>
+
+  <div class="row">
+    <label>Renderer Engine</label>
+    <select id="engineSelect">
+      <option value="mesh">Off-Axis 3D Mesh (Mesh4D, halo-free)</option>
+      <option value="pom">Multi-Step Parallax Occlusion (8-tap)</option>
+      <option value="depth">Inspect 16-bit Depth Map</option>
+    </select>
+  </div>
+
+  <div class="row">
+    <label>Angle-of-View Driver</label>
+    <select id="driverSelect">
+      <option value="pointer+drift">Pointer + Ambient Drift (Desktop/TV)</option>
+      <option value="pointer">Pointer Angle-of-View Only</option>
+      <option value="drift">Ambient Living-Room Drift Only</option>
+      <option value="gyro">Device Gyroscope (Mobile/MORGANA)</option>
+    </select>
+  </div>
+
+  <div class="row">
+    <label>3D Depth Strength <span class="val" id="vStrength">0.032</span></label>
+    <input id="strength" type="range" min="0.000" max="0.080" step="0.001" value="0.032" />
+  </div>
+
+  <div class="row">
+    <label>Focus Plane (screen glass) <span class="val" id="vFocus">0.55</span></label>
+    <input id="focus" type="range" min="0.00" max="1.00" step="0.01" value="0.55" />
+  </div>
+
+  <div class="row">
+    <label>Drift Speed <span class="val" id="vDrift">0.45</span></label>
+    <input id="driftSpeed" type="range" min="0.00" max="1.50" step="0.05" value="0.45" />
+  </div>
+
+  <div class="row">
+    <label>Smoothing (spring) <span class="val" id="vSmooth">0.08</span></label>
+    <input id="smooth" type="range" min="0.02" max="0.30" step="0.01" value="0.08" />
+  </div>
+
+  <div class="btn-row">
+    <button id="btnFull">Fullscreen</button>
+    <button id="btnCopy">Copy .parallax.json</button>
+  </div>
+
+  <div id="status">Loading textures...</div>
+</div>
+<button id="toggleHud">Hide UI (H)</button>
+
+<script>
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, depth: true, powerPreference: 'high-performance' });
+if (!gl) { document.getElementById('status').textContent = 'WebGL2 unavailable'; throw new Error('No WebGL2'); }
+
+// --- Shaders ---
+// 1. Off-Axis 3D Mesh (Mesh4D window frustum: d = depth, focus locked to screen glass, edge-stretch attenuation)
+const MESH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aUv;
+uniform sampler2D uDepthRg8;
+uniform vec2 uCamera;     // smoothed 2D angle-of-view [-1..1]
+uniform float uStrength;  // depth relief scale
+uniform float uFocus;     // [0..1] depth pinned to screen glass
+uniform vec2 uTexel;
+uniform vec2 uCoverScale; // aspect-preserving cover zoom
+out vec2 vUv;
+out float vStretch;
+
+float sampleDepth(vec2 uv) {
+  vec2 rg = texture(uDepthRg8, clamp(uv, 0.0, 1.0)).rg;
+  return rg.r + rg.g / 255.0; // full 16-bit RG8 decode, near=1, far=0
+}
+
+void main() {
+  vUv = aUv;
+  float d = sampleDepth(aUv);
+  // Detect silhouette cliff steepness for halo-free stretch damping
+  float dL = sampleDepth(aUv - vec2(uTexel.x, 0.0));
+  float dR = sampleDepth(aUv + vec2(uTexel.x, 0.0));
+  float dU = sampleDepth(aUv - vec2(0.0, uTexel.y));
+  float dD = sampleDepth(aUv + vec2(0.0, uTexel.y));
+  float grad = max(max(abs(dR - dL), abs(dD - dU)), 0.0);
+  vStretch = smoothstep(0.06, 0.22, grad);
+
+  // Off-axis window frustum projection:
+  // Foreground (d > uFocus) moves opposite uCamera; background (d < uFocus) moves with uCamera.
+  // Slightly overscale so borders never expose black edges.
+  float overscan = 1.0 + uStrength * 2.2;
+  vec2 ndc = (aUv * 2.0 - 1.0) * vec2(1.0, -1.0);
+  float relDepth = d - uFocus;
+  vec2 shift = -uCamera * relDepth * uStrength * 2.4;
+  vec2 pos = (ndc * overscan + shift) * uCoverScale;
+  // Closer vertices have smaller clip z (front-most wins depth test -> real occlusion!)
+  float z = 0.9 - d * 1.8;
+  gl_Position = vec4(pos, z, 1.0);
+}`;
+
+const MESH_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+in float vStretch;
+uniform sampler2D uColor;
+uniform sampler2D uDepthRg8;
+uniform vec2 uTexel;
+out vec4 outColor;
+
+float sampleDepth(vec2 uv) {
+  vec2 rg = texture(uDepthRg8, clamp(uv, 0.0, 1.0)).rg;
+  return rg.r + rg.g / 255.0;
+}
+
+void main() {
+  vec3 c = texture(uColor, vUv).rgb;
+  // On steep disoccluded triangles, pull fill softly from the farther neighbor (prevents foreground smear halos)
+  if (vStretch > 0.02) {
+    vec3 bgSum = vec3(0.0);
+    float wSum = 0.0;
+    float d0 = sampleDepth(vUv);
+    for (int j = -1; j <= 1; j++) {
+      for (int i = -1; i <= 1; i++) {
+        vec2 o = vUv + vec2(float(i), float(j)) * uTexel * 3.0;
+        float dn = sampleDepth(o);
+        float w = exp(-max(0.0, dn - d0) * 14.0);
+        bgSum += texture(uColor, o).rgb * w;
+        wSum += w;
+      }
+    }
+    vec3 bg = bgSum / max(wSum, 1e-4);
+    c = mix(c, bg, vStretch * 0.65);
+  }
+  outColor = vec4(c, 1.0);
+}`;
+
+// 2. Multi-step Parallax Occlusion Mapping (POM) fullscreen quad (also used for Depth View)
+const QUAD_VS = `#version 300 es
+precision highp float;
+const vec2 P[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
+out vec2 vScreenUv;
+void main() {
+  vec2 p = P[gl_VertexID];
+  vScreenUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const POM_FS = `#version 300 es
+precision highp float;
+in vec2 vScreenUv;
+uniform sampler2D uColor;
+uniform sampler2D uDepthRg8;
+uniform vec2 uCamera;
+uniform float uStrength;
+uniform float uFocus;
+uniform vec2 uCoverScale;
+uniform int uShowDepth;
+out vec4 outColor;
+
+float sampleDepth(vec2 uv) {
+  vec2 rg = texture(uDepthRg8, clamp(uv, 0.0, 1.0)).rg;
+  return rg.r + rg.g / 255.0;
+}
+
+void main() {
+  vec2 ndc = (vScreenUv * 2.0 - 1.0) / uCoverScale;
+  float overscan = 1.0 + uStrength * 2.0;
+  vec2 uv = vec2(ndc.x, -ndc.y) / overscan * 0.5 + 0.5;
+
+  if (uShowDepth == 1) {
+    float d = sampleDepth(uv);
+    outColor = vec4(vec3(d), 1.0);
+    return;
+  }
+
+  // 8-tap iterative parallax occlusion search (eliminates single-tap halo artifacts)
+  vec2 ray = uCamera * vec2(1.0, -1.0) * uStrength * 1.35;
+  const int STEPS = 8;
+  float bestD = sampleDepth(uv);
+  vec2 curUv = uv;
+  for (int i = 0; i < STEPS; i++) {
+    float t = float(i) / float(STEPS - 1);
+    float layerD = 1.0 - t;
+    vec2 testUv = uv + ray * (layerD - uFocus);
+    float sd = sampleDepth(testUv);
+    if (sd >= layerD) {
+      curUv = testUv;
+      bestD = sd;
+      break;
+    }
+    curUv = testUv;
+  }
+  // Refine one linear step around hit
+  vec2 finalUv = clamp(uv + ray * (bestD - uFocus), 0.001, 0.999);
+  outColor = vec4(texture(uColor, finalUv).rgb, 1.0);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function makeProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const meshProg = makeProgram(MESH_VS, MESH_FS);
+const pomProg = makeProgram(QUAD_VS, POM_FS);
+
+// Build high-res 256x144 triangulated mesh grid
+const NX = 256, NY = 144;
+const verts = new Float32Array((NX + 1) * (NY + 1) * 2);
+let vi = 0;
+for (let y = 0; y <= NY; y++) {
+  for (let x = 0; x <= NX; x++) {
+    verts[vi++] = x / NX;
+    verts[vi++] = y / NY;
+  }
+}
+const indices = new Uint32Array(NX * NY * 6);
+let ii = 0;
+for (let y = 0; y < NY; y++) {
+  for (let x = 0; x < NX; x++) {
+    const a = y * (NX + 1) + x;
+    const b = a + 1;
+    const c = a + (NX + 1);
+    const d = c + 1;
+    indices[ii++] = a; indices[ii++] = c; indices[ii++] = b;
+    indices[ii++] = b; indices[ii++] = c; indices[ii++] = d;
+  }
+}
+const meshVao = gl.createVertexArray();
+gl.bindVertexArray(meshVao);
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const ibo = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+const quadVao = gl.createVertexArray();
+
+let texColor = null, texDepth = null, imgW = 3840, imgH = 2160, currentMeta = null;
+
+function createTex(img, linear) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, linear ? gl.LINEAR : gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, linear ? gl.LINEAR : gl.NEAREST);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  return t;
+}
+
+function loadImage(url) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error('Failed to load ' + url));
+    im.src = url;
+  });
+}
+
+async function loadWallpaper(name) {
+  const status = document.getElementById('status');
+  status.textContent = `Loading ${name}...`;
+  const meta = await (await fetch(`../out/${name}.parallax.json`)).json();
+  currentMeta = meta;
+  const [cImg, dImg] = await Promise.all([
+    loadImage(`../out/${meta.color}`),
+    loadImage(`../out/${meta.depth_rg8}`),
+  ]);
+  if (texColor) gl.deleteTexture(texColor);
+  if (texDepth) gl.deleteTexture(texDepth);
+  texColor = createTex(cImg, true);
+  texDepth = createTex(dImg, true);
+  imgW = cImg.naturalWidth;
+  imgH = cImg.naturalHeight;
+  status.textContent = `${name}: ${imgW}x${imgH}\n16-bit RG8 depth loaded\nMove mouse or fullscreen (F)`;
+}
+
+// --- Angle-of-View Drivers ---
+let pointerX = 0, pointerY = 0, lastPointerTs = 0;
+let gyroX = 0, gyroY = 0, gyroBaseB = null, gyroBaseG = null;
+let camX = 0, camY = 0;
+
+window.addEventListener('pointermove', (e) => {
+  pointerX = (e.clientX / window.innerWidth) * 2 - 1;
+  pointerY = (e.clientY / window.innerHeight) * 2 - 1;
+  lastPointerTs = performance.now();
+});
+window.addEventListener('deviceorientation', (e) => {
+  if (e.beta == null || e.gamma == null) return;
+  if (gyroBaseB == null) { gyroBaseB = e.beta; gyroBaseG = e.gamma; }
+  gyroX = Math.max(-1, Math.min(1, (e.gamma - gyroBaseG) / 25));
+  gyroY = Math.max(-1, Math.min(1, (e.beta - gyroBaseB) / 25));
+});
+
+// UI controls
+const $ = (id) => document.getElementById(id);
+const syncVals = () => {
+  $('vStrength').textContent = (+$('strength').value).toFixed(3);
+  $('vFocus').textContent = (+$('focus').value).toFixed(2);
+  $('vDrift').textContent = (+$('driftSpeed').value).toFixed(2);
+  $('vSmooth').textContent = (+$('smooth').value).toFixed(2);
+};
+['strength','focus','driftSpeed','smooth'].forEach(id => $(id).addEventListener('input', syncVals));
+$('wallSelect').addEventListener('change', (e) => loadWallpaper(e.target.value));
+$('btnFull').addEventListener('click', () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+$('toggleHud').addEventListener('click', () => {
+  $('hud').classList.toggle('hidden');
+  $('toggleHud').textContent = $('hud').classList.contains('hidden') ? 'Show UI (H)' : 'Hide UI (H)';
+});
+$('btnCopy').addEventListener('click', async () => {
+  if (!currentMeta) return;
+  const out = { ...currentMeta, strength: +$('strength').value, focus: +$('focus').value };
+  await navigator.clipboard.writeText(JSON.stringify(out, null, 2));
+  $('status').textContent = 'Copied updated .parallax.json!';
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'h' || e.key === 'H') $('toggleHud').click();
+  if (e.key === 'f' || e.key === 'F') $('btnFull').click();
+});
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+let frames = 0, lastFpsTs = performance.now();
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!texColor || !texDepth) return;
+
+  frames++;
+  if (ts - lastFpsTs >= 500) {
+    $('fps').textContent = `${Math.round(frames * 1000 / (ts - lastFpsTs))} fps`;
+    frames = 0; lastFpsTs = ts;
+  }
+
+  const driver = $('driverSelect').value;
+  const driftSpd = +$('driftSpeed').value;
+  const t = ts * 0.001 * driftSpd;
+  const dx = Math.sin(t * 0.75) * 0.65;
+  const dy = Math.sin(t * 1.15 + 0.7) * 0.40;
+
+  let tx = 0, ty = 0;
+  if (driver === 'pointer') { tx = pointerX; ty = pointerY; }
+  else if (driver === 'drift') { tx = dx; ty = dy; }
+  else if (driver === 'gyro') { tx = gyroX; ty = gyroY; }
+  else {
+    const idleFade = Math.min(1, Math.max(0, (ts - lastPointerTs - 2000) / 3000));
+    tx = pointerX * (1 - 0.5 * idleFade) + dx * (0.35 + 0.65 * idleFade);
+    ty = pointerY * (1 - 0.5 * idleFade) + dy * (0.35 + 0.65 * idleFade);
+  }
+  const sm = +$('smooth').value;
+  camX += (tx - camX) * sm;
+  camY += (ty - camY) * sm;
+
+  const winAsp = canvas.width / canvas.height;
+  const imgAsp = imgW / imgH;
+  const coverX = imgAsp > winAsp ? imgAsp / winAsp : 1.0;
+  const coverY = imgAsp > winAsp ? 1.0 : winAsp / imgAsp;
+
+  const strength = +$('strength').value;
+  const focus = +$('focus').value;
+  const engine = $('engineSelect').value;
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texColor);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, texDepth);
+
+  if (engine === 'mesh') {
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.useProgram(meshProg);
+    gl.uniform1i(gl.getUniformLocation(meshProg, 'uColor'), 0);
+    gl.uniform1i(gl.getUniformLocation(meshProg, 'uDepthRg8'), 1);
+    gl.uniform2f(gl.getUniformLocation(meshProg, 'uCamera'), camX, camY);
+    gl.uniform1f(gl.getUniformLocation(meshProg, 'uStrength'), strength);
+    gl.uniform1f(gl.getUniformLocation(meshProg, 'uFocus'), focus);
+    gl.uniform2f(gl.getUniformLocation(meshProg, 'uTexel'), 1 / imgW, 1 / imgH);
+    gl.uniform2f(gl.getUniformLocation(meshProg, 'uCoverScale'), coverX, coverY);
+    gl.bindVertexArray(meshVao);
+    gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
+  } else {
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(pomProg);
+    gl.uniform1i(gl.getUniformLocation(pomProg, 'uColor'), 0);
+    gl.uniform1i(gl.getUniformLocation(pomProg, 'uDepthRg8'), 1);
+    gl.uniform2f(gl.getUniformLocation(pomProg, 'uCamera'), camX, camY);
+    gl.uniform1f(gl.getUniformLocation(pomProg, 'uStrength'), strength);
+    gl.uniform1f(gl.getUniformLocation(pomProg, 'uFocus'), focus);
+    gl.uniform2f(gl.getUniformLocation(pomProg, 'uCoverScale'), coverX, coverY);
+    gl.uniform1i(gl.getUniformLocation(pomProg, 'uShowDepth'), engine === 'depth' ? 1 : 0);
+    gl.bindVertexArray(quadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+
+syncVals();
+loadWallpaper('aine-4k').then(() => requestAnimationFrame(frame));
+</script>
+</body>
+</html>

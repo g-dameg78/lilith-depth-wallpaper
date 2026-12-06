@@ -1,0 +1,8 @@
+{
+  "uuid": "lilith-depth-wallpaper@lilithos.org",
+  "name": "Lilith 4D Depth Parallax Wallpaper",
+  "description": "Applies 16-bit depth-map parallax (pointer angle-of-view + gentle ambient drift) to GNOME desktop wallpapers that have a depth/<name>.depth_rg8.png sidecar.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "version": 1,
+  "url": "https://github.com/g-dameg78/lilith-depth-wallpaper"
+}

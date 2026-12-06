@@ -1,0 +1,423 @@
+package org.lilithos.depthwallpaper;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.os.Environment;
+import android.os.SystemClock;
+import android.service.wallpaper.WallpaperService;
+import android.util.Log;
+import android.view.Display;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Multi-monitor OpenGL ES 3.0 live wallpaper service.
+ * Each connected display spawns an independent Engine with its own EGL context and artwork pack.
+ * Uses hardware gyroscope/rotation vector when available (phones), and smooth ambient drift +
+ * touch/pointer angle-of-view steering on desktops/TVs without a gyroscope.
+ */
+public final class DepthWallpaperService extends WallpaperService {
+    private static final String TAG = "Lilith4DService";
+    public static final String PREFS_NAME = "lilith_depth_prefs";
+    public static final String KEY_STRENGTH = "strength";
+    public static final String KEY_FOCUS = "focus";
+    public static final String KEY_DRIFT = "drift_speed";
+    public static final String KEY_RELOAD_GEN = "reload_gen";
+
+    public static File getPackDirectory(Context ctx) {
+        File ext = Environment.getExternalStorageDirectory();
+        File primary = new File(ext, "Lilith4D");
+        if (primary.isDirectory() && primary.canRead()) {
+            File[] items = primary.listFiles();
+            if (items != null && items.length > 0) return primary;
+        }
+        if (ctx != null) {
+            File appPacks = ctx.getExternalFilesDir("packs");
+            if (appPacks != null) {
+                if (!appPacks.exists()) appPacks.mkdirs();
+                return appPacks;
+            }
+        }
+        return primary;
+    }
+
+    @Override
+    public Engine onCreateEngine() {
+        return new DepthEngine();
+    }
+
+    private final class DepthEngine extends Engine
+            implements SensorEventListener, SharedPreferences.OnSharedPreferenceChangeListener {
+
+        private final Object lock = new Object();
+        private SurfaceHolder currentHolder = null;
+        private int surfaceW = 1920;
+        private int surfaceH = 1080;
+        private boolean visible = false;
+        private boolean running = false;
+        private boolean needsResize = false;
+        private boolean needsReload = true;
+        private Thread renderThread = null;
+
+        private int displayId = Display.DEFAULT_DISPLAY;
+        private int displaySlot = 0;
+
+        // Shared user tuning
+        private volatile float prefStrength = 0.030f;
+        private volatile float prefFocus = 0.55f;
+        private volatile float prefDriftSpeed = 0.42f;
+        private volatile float packStrength = -1f;
+        private volatile float packFocus = -1f;
+
+        // Angle-of-view state
+        private SensorManager sensorManager;
+        private Sensor rotSensor;
+        private boolean hasGyro = false;
+        private final float[] rotMat = new float[9];
+        private final float[] orient = new float[3];
+        private float basePitch = Float.NaN;
+        private float baseRoll = Float.NaN;
+        private volatile float gyroX = 0f, gyroY = 0f;
+
+        private volatile float pointerX = 0f, pointerY = 0f;
+        private volatile long lastPointerMs = 0L;
+        private volatile float homeOffset = 0f;
+
+        @Override
+        public void onCreate(SurfaceHolder surfaceHolder) {
+            super.onCreate(surfaceHolder);
+            setTouchEventsEnabled(true);
+            try {
+                Context dc = getDisplayContext();
+                if (dc != null && dc.getDisplay() != null) {
+                    displayId = dc.getDisplay().getDisplayId();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Display lookup failed; using default display 0", t);
+            }
+            displaySlot = (displayId == Display.DEFAULT_DISPLAY) ? 0 : 1;
+            Log.i(TAG, "Engine created for displayId=" + displayId + " (slot=" + displaySlot + ")");
+
+            SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            readPrefs(sp);
+            sp.registerOnSharedPreferenceChangeListener(this);
+
+            sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
+            if (sensorManager != null) {
+                rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+                if (rotSensor == null) {
+                    rotSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+                }
+                hasGyro = (rotSensor != null);
+            }
+            Log.i(TAG, "displayId=" + displayId + " hasGyro=" + hasGyro);
+        }
+
+        private void readPrefs(SharedPreferences sp) {
+            prefStrength = sp.getFloat(KEY_STRENGTH, 0.030f);
+            prefFocus = sp.getFloat(KEY_FOCUS, 0.55f);
+            prefDriftSpeed = sp.getFloat(KEY_DRIFT, 0.42f);
+        }
+
+        @Override
+        public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
+            readPrefs(sp);
+            if (KEY_RELOAD_GEN.equals(key)) {
+                synchronized (lock) {
+                    needsReload = true;
+                    lock.notifyAll();
+                }
+            }
+        }
+
+        @Override
+        public void onSurfaceCreated(SurfaceHolder holder) {
+            super.onSurfaceCreated(holder);
+            synchronized (lock) {
+                currentHolder = holder;
+                running = true;
+                needsReload = true;
+                renderThread = new Thread(this::renderLoop, "Lilith4D-d" + displayId);
+                renderThread.start();
+            }
+        }
+
+        @Override
+        public void onSurfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            super.onSurfaceChanged(holder, format, width, height);
+            synchronized (lock) {
+                currentHolder = holder;
+                surfaceW = Math.max(1, width);
+                surfaceH = Math.max(1, height);
+                needsResize = true;
+                lock.notifyAll();
+            }
+        }
+
+        @Override
+        public void onVisibilityChanged(boolean isVisible) {
+            super.onVisibilityChanged(isVisible);
+            synchronized (lock) {
+                visible = isVisible;
+                lock.notifyAll();
+            }
+            if (sensorManager != null && rotSensor != null) {
+                if (isVisible) {
+                    basePitch = Float.NaN;
+                    baseRoll = Float.NaN;
+                    sensorManager.registerListener(this, rotSensor, SensorManager.SENSOR_DELAY_GAME);
+                } else {
+                    sensorManager.unregisterListener(this);
+                }
+            }
+        }
+
+        @Override
+        public void onTouchEvent(MotionEvent event) {
+            if (event == null) return;
+            float w = Math.max(1f, surfaceW);
+            float h = Math.max(1f, surfaceH);
+            pointerX = Math.max(-1f, Math.min(1f, (event.getX() / w) * 2f - 1f));
+            pointerY = Math.max(-1f, Math.min(1f, (event.getY() / h) * 2f - 1f));
+            lastPointerMs = SystemClock.uptimeMillis();
+        }
+
+        @Override
+        public void onOffsetsChanged(float xOffset, float yOffset, float xStep, float yStep, int xPx, int yPx) {
+            homeOffset = (xOffset - 0.5f) * 0.4f;
+        }
+
+        @Override
+        public void onSurfaceDestroyed(SurfaceHolder holder) {
+            super.onSurfaceDestroyed(holder);
+            stopRenderThread();
+        }
+
+        @Override
+        public void onDestroy() {
+            super.onDestroy();
+            if (sensorManager != null) sensorManager.unregisterListener(this);
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this);
+            stopRenderThread();
+        }
+
+        private void stopRenderThread() {
+            Thread t;
+            synchronized (lock) {
+                running = false;
+                t = renderThread;
+                renderThread = null;
+                lock.notifyAll();
+            }
+            if (t != null) {
+                try {
+                    t.join(1500);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event.sensor.getType() != Sensor.TYPE_GAME_ROTATION_VECTOR
+                    && event.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) {
+                return;
+            }
+            SensorManager.getRotationMatrixFromVector(rotMat, event.values);
+            SensorManager.getOrientation(rotMat, orient);
+            float pitch = orient[1];
+            float roll = orient[2];
+            if (Float.isNaN(basePitch)) {
+                basePitch = pitch;
+                baseRoll = roll;
+            }
+            // Gently re-center baseline so posture changes don't pin tilt at the edge
+            basePitch += (pitch - basePitch) * 0.004f;
+            baseRoll += (roll - baseRoll) * 0.004f;
+
+            float nx = (roll - baseRoll) / 0.45f;
+            float ny = (pitch - basePitch) / 0.45f;
+            gyroX = Math.max(-1f, Math.min(1f, nx));
+            gyroY = Math.max(-1f, Math.min(1f, ny));
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+        private void loadDisplayPack(DepthMeshRenderer renderer) {
+            File dir = getPackDirectory(DepthWallpaperService.this);
+            String[] stems = new String[]{
+                    "display_" + displayId,
+                    "display_" + displaySlot,
+                    "default"
+            };
+            File chosenColor = null;
+            String chosenStem = null;
+            for (String stem : stems) {
+                File png = new File(dir, stem + ".png");
+                if (png.isFile()) {
+                    chosenColor = png;
+                    chosenStem = stem;
+                    break;
+                }
+                File jpg = new File(dir, stem + ".jpg");
+                if (jpg.isFile()) {
+                    chosenColor = jpg;
+                    chosenStem = stem;
+                    break;
+                }
+            }
+            if (chosenColor == null) {
+                Log.i(TAG, "No pack found in " + dir + " for displayId=" + displayId + "; using fallback");
+                return;
+            }
+            File depthRg8 = new File(new File(dir, "depth"), chosenStem + ".depth_rg8.png");
+            if (!depthRg8.isFile()) {
+                depthRg8 = new File(new File(dir, "depth"), chosenStem + ".depth.png");
+            }
+            renderer.loadPack(chosenColor, depthRg8);
+
+            // Optional per-pack strength/focus defaults from <stem>.parallax.json
+            packStrength = -1f;
+            packFocus = -1f;
+            File metaFile = new File(dir, chosenStem + ".parallax.json");
+            if (metaFile.isFile()) {
+                try (FileInputStream fis = new FileInputStream(metaFile)) {
+                    byte[] buf = new byte[(int) Math.min(metaFile.length(), 65536)];
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        JSONObject j = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        if (j.has("strength")) packStrength = (float) j.getDouble("strength");
+                        if (j.has("focus")) packFocus = (float) j.getDouble("focus");
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed reading " + metaFile, t);
+                }
+            }
+        }
+
+        private void renderLoop() {
+            EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
+            EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
+            EGLSurface eglSurface = EGL14.EGL_NO_SURFACE;
+            DepthMeshRenderer renderer = new DepthMeshRenderer();
+
+            try {
+                eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+                int[] ver = new int[2];
+                if (!EGL14.eglInitialize(eglDisplay, ver, 0, ver, 1)) {
+                    throw new RuntimeException("eglInitialize failed");
+                }
+                int[] cfgAttr = {
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_ALPHA_SIZE, 8,
+                        EGL14.EGL_DEPTH_SIZE, 16,
+                        EGL14.EGL_RENDERABLE_TYPE, 0x00000040, // EGL_OPENGL_ES3_BIT_KHR
+                        EGL14.EGL_NONE
+                };
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] numCfg = new int[1];
+                if (!EGL14.eglChooseConfig(eglDisplay, cfgAttr, 0, configs, 0, 1, numCfg, 0) || numCfg[0] == 0) {
+                    throw new RuntimeException("eglChooseConfig failed");
+                }
+                int[] ctxAttr = { EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE };
+                eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttr, 0);
+                if (eglContext == EGL14.EGL_NO_CONTEXT) {
+                    throw new RuntimeException("eglCreateContext failed");
+                }
+                SurfaceHolder holder;
+                synchronized (lock) { holder = currentHolder; }
+                int[] surfAttr = { EGL14.EGL_NONE };
+                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], holder, surfAttr, 0);
+                if (eglSurface == EGL14.EGL_NO_SURFACE) {
+                    throw new RuntimeException("eglCreateWindowSurface failed");
+                }
+                if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                    throw new RuntimeException("eglMakeCurrent failed");
+                }
+                EGL14.eglSwapInterval(eglDisplay, 1);
+
+                renderer.init();
+                float camX = 0f, camY = 0f;
+                long tStart = SystemClock.uptimeMillis();
+
+                while (true) {
+                    boolean doResize, doReload;
+                    int w, h;
+                    synchronized (lock) {
+                        while (running && !visible && !needsReload) {
+                            try { lock.wait(500); } catch (InterruptedException ignored) {}
+                        }
+                        if (!running) break;
+                        doResize = needsResize;
+                        needsResize = false;
+                        doReload = needsReload;
+                        needsReload = false;
+                        w = surfaceW;
+                        h = surfaceH;
+                    }
+
+                    if (doResize) renderer.resize(w, h);
+                    if (doReload) loadDisplayPack(renderer);
+
+                    long now = SystemClock.uptimeMillis();
+                    float sec = (now - tStart) * 0.001f * prefDriftSpeed;
+                    // Phase-offset secondary displays slightly so dual monitors breathe harmoniously
+                    float phase = displaySlot * 0.65f;
+                    float dx = (float) Math.sin(sec * 0.72f + phase) * 0.62f;
+                    float dy = (float) Math.sin(sec * 1.12f + 0.7f + phase) * 0.36f;
+
+                    float tx, ty;
+                    if (hasGyro) {
+                        tx = gyroX + homeOffset * 0.5f;
+                        ty = gyroY;
+                    } else {
+                        long idleMs = now - lastPointerMs;
+                        float idleFade = Math.max(0f, Math.min(1f, (idleMs - 2000f) / 3000f));
+                        tx = pointerX * (1f - 0.65f * idleFade) + dx * (0.30f + 0.70f * idleFade) + homeOffset;
+                        ty = pointerY * (1f - 0.65f * idleFade) + dy * (0.30f + 0.70f * idleFade);
+                    }
+                    camX += (tx - camX) * 0.07f;
+                    camY += (ty - camY) * 0.07f;
+
+                    float strength = prefStrength > 0f ? prefStrength : (packStrength > 0f ? packStrength : 0.030f);
+                    float focus = prefFocus >= 0f ? prefFocus : (packFocus >= 0f ? packFocus : 0.55f);
+
+                    renderer.draw(camX, camY, strength, focus);
+                    EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+
+                    // Target ~45–60 fps gently without spinning CPU when vsync returns early
+                    SystemClock.sleep(16);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Render loop error on displayId=" + displayId, t);
+            } finally {
+                try { renderer.release(); } catch (Throwable ignored) {}
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                    if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface);
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext);
+                    EGL14.eglTerminate(eglDisplay);
+                }
+            }
+        }
+    }
+}
