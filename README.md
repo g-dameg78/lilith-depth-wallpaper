@@ -69,5 +69,15 @@ adb push out/my-wallpaper.png /sdcard/Lilith4D/display_0.png
 adb push out/depth/my-wallpaper.depth_rg8.png /sdcard/Lilith4D/depth/display_0.depth_rg8.png
 ```
 
+### Export for Social Media (Facebook 3D Photos + Instagram/Reels 60fps MP4 loops)
+```bash
+python3 pipeline/export_social.py out/*.parallax.json --out-dir ./social-export
+```
+Generates:
+- `facebook-3d-photos/<name>.jpg` + `<name>_depth.png` (drop both into a Facebook desktop post for an interactive 3D Photo)
+- `instagram-feed-4x5/` (`1080×1350` 60fps seamless loops)
+- `instagram-reels-9x16/` (`1080×1920` 60fps seamless loops)
+- `widescreen-16x9/` (`1920×1080` 60fps seamless loops)
+
 ## License
 Apache License 2.0 — see [LICENSE](LICENSE).
