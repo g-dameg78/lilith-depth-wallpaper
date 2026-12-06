@@ -38,6 +38,23 @@ Built cleanly against Android SDK 36 (`org.lilithos.depthwallpaper`, zero third-
 ### 4. GNOME 46–50 Shell Extension (`gnome-shell/lilith-depth-wallpaper@lilithos.org/`)
 Lightweight `Clutter.ShaderEffect` extension that attaches an 8-tap depth-parallax shader to GNOME's desktop background actors whenever a matching `depth/<name>.depth_rg8.png` sidecar sits next to the active wallpaper (coexists cleanly with wallpaper shufflers), driven by pointer angle-of-view + gentle idle drift per monitor.
 
+### 5. Lilith 4D Photo Lab (`app/`) — Real Camera Photos -> 3D Web App (PWA)
+Turn real camera photos (JPG, PNG, WebP, or DSLR/mirrorless RAW `.RW2`/`.DNG`/`.ARW`/`.CR3` via `darktable-cli`, with automatic EXIF rotation) into interactive 16-bit 3D images with zero terminal commands:
+- **Camera & drag-and-drop upload** from desktop or mobile browser (`Take Photo` / `Choose Photo`)
+- **Scene mode toggle:** `Outdoor / Sky` (top-connected sky lock) vs `Indoor / Macro` (continuous depth with no sky mask)
+- **Live 60 fps WebGL2 preview:** Off-Axis 3D Mesh, 8-Tap POM, Red/Cyan 3D Anaglyph, and 16-bit Depth Inspector
+- **One-click exports:** Facebook 3D Photo `.zip` pair (`<name>.jpg` + `<name>_depth.png`), 60 fps seamless looping MP4s (9:16 IG Reel, 4:5 IG Feed, 16:9 1080p60), and optional 1-click ADB push to connected Android devices
+
+```bash
+python3 app/server.py \
+  --port 18404 \
+  --packs-dir ./out \
+  --exports-dir ./exports \
+  --comfy-host http://127.0.0.1:8188 \
+  --comfy-root /path/to/ComfyUI \
+  --enable-adb
+```
+
 ## Quick Start
 
 ### Generate a depth pack (requires local ComfyUI with Depth Anything 3)

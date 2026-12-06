@@ -33,7 +33,7 @@ import uuid
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from scipy.ndimage import (
     binary_closing,
     gaussian_filter,
@@ -42,6 +42,10 @@ from scipy.ndimage import (
     median_filter,
     uniform_filter,
 )
+import subprocess
+import tempfile
+
+RAW_EXTS = {".rw2", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".raf"}
 
 DEFAULT_MODEL = "depth_anything_3_mono_large.safetensors"
 
@@ -284,18 +288,44 @@ def fuse_tiled_span(
     return fused_d, fused_s
 
 
+def load_camera_image(src: Path, max_dim: int = 3840) -> Image.Image:
+    """Load JPG/PNG/WebP or camera RAW (via darktable-cli if present), apply EXIF orientation, and cap size."""
+    tmp_out = None
+    try:
+        if src.suffix.lower() in RAW_EXTS:
+            dt = shutil.which("darktable-cli")
+            if not dt:
+                raise RuntimeError(f"RAW file {src.name} requires darktable-cli in PATH")
+            fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="lilith-raw-")
+            os.close(fd)
+            os.unlink(tmp_name)
+            tmp_out = Path(tmp_name)
+            subprocess.run([dt, str(src), str(tmp_out)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            im = Image.open(tmp_out)
+        else:
+            im = Image.open(src)
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        if max_dim > 0 and max(im.width, im.height) > max_dim:
+            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        return im
+    finally:
+        if tmp_out is not None and tmp_out.exists():
+            tmp_out.unlink()
+
+
 def refine_depth(
     rgb_img: Image.Image,
     raw_depth: np.ndarray,
     sky_prob: np.ndarray | None,
     dilate_px: int = 2,
     guide_radius: int = 6,
+    use_sky_mask: bool = True,
 ) -> np.ndarray:
     """Hole-free, sharp-silhouette depth refinement -> float32 [0, 1] (near=1.0 white, far=0.0 black)."""
     d = raw_depth.astype(np.float32)
     d = median_filter(d, size=3)
 
-    clean_sky = extract_clean_top_sky(sky_prob) if sky_prob is not None else np.zeros_like(d)
+    clean_sky = extract_clean_top_sky(sky_prob) if (use_sky_mask and sky_prob is not None) else np.zeros_like(d)
     non_sky = clean_sky < 0.25
 
     valid = d[non_sky] if non_sky.sum() > 1000 else d.ravel()
@@ -341,10 +371,7 @@ def save_outputs(
     depth_dir.mkdir(parents=True, exist_ok=True)
 
     color_out = out_dir / f"{name}.png"
-    if src_path.suffix.lower() == ".png":
-        shutil.copy2(src_path, color_out)
-    else:
-        pil_img.convert("RGB").save(color_out, "PNG")
+    pil_img.convert("RGB").save(color_out, "PNG")
 
     d16 = np.round(np.clip(depth01, 0.0, 1.0) * 65535.0).astype(np.uint16)
     depth16_out = depth_dir / f"{name}.depth.png"
@@ -393,15 +420,18 @@ def main():
     ap.add_argument("--focus", type=float, default=0.55)
     ap.add_argument("--dilate", type=int, default=2)
     ap.add_argument("--guide-radius", type=int, default=6)
+    ap.add_argument("--scene", choices=["auto", "indoor"], default="auto",
+                    help="auto = top-border sky mask for outdoor/fantasy; indoor = continuous depth (portraits/macro/indoors)")
+    ap.add_argument("--max-dim", type=int, default=3840, help="Resize longest side to <= max-dim (0 = keep original)")
     args = ap.parse_args()
 
     src = args.image.resolve()
     if not src.is_file():
         sys.exit(f"Input not found: {src}")
     name = args.name or src.stem
-    pil_img = Image.open(src).convert("RGB")
+    pil_img = load_camera_image(src, max_dim=args.max_dim)
     t0 = time.time()
-    print(f"[{name}] {pil_img.width}x{pil_img.height} -> DA3 ({args.model} @ {args.resolution}px)...")
+    print(f"[{name}] {pil_img.width}x{pil_img.height} (scene={args.scene}) -> DA3 ({args.model} @ {args.resolution}px)...")
 
     raw_depth, sky_prob = run_comfy_da3_depth_and_sky(
         pil_img, args.comfy_host, args.comfy_root.resolve(), resolution=args.resolution, model_name=args.model, tag=name[:12]
@@ -414,7 +444,10 @@ def main():
         )
         tiled = True
 
-    refined = refine_depth(pil_img, raw_depth, sky_prob, dilate_px=args.dilate, guide_radius=args.guide_radius)
+    refined = refine_depth(
+        pil_img, raw_depth, sky_prob,
+        dilate_px=args.dilate, guide_radius=args.guide_radius, use_sky_mask=(args.scene != "indoor"),
+    )
     meta = save_outputs(
         src, pil_img, refined, args.out_dir, name, args.model, args.resolution, tiled,
         strength=args.strength, focus=args.focus,
