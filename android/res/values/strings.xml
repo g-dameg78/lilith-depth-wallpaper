@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Lilith 4D Wallpaper</string>
-    <string name="wallpaper_desc">Multi-monitor 16-bit depth-mesh parallax with gyroscope and desktop angle-of-view motion.</string>
+    <string name="app_name">Lilith 4D Stationary</string>
+    <string name="wallpaper_desc">Stationary-screen 16-bit 4D depth parallax for desktops, dual-4K monitors, TVs, and SBCs (VOP2-safe fixed EGL buffer, ambient drift &amp; pointer AoV).</string>
 </resources>

@@ -1,4 +1,4 @@
-package org.lilithos.depthwallpaper;
+package org.lilithos.depthwallpaper.stationary;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -10,106 +10,117 @@ import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-import java.nio.IntBuffer;
 
 /**
- * OpenGL ES 3.0 Off-Axis 3D Photo Mesh renderer for 16-bit RG8 depth packs.
- * Caps decoded textures at <= 3840x2160 to stay safely within SBC VOP2 plane limits.
+ * Mali/SBC-safe OpenGL ES 3.0 Fragment-Shader 8-Tap Binary-Refined POM renderer.
+ * Draws a single 4-vertex fullscreen strip (no vertex texture fetches, no index buffers,
+ * no depth buffer) so stationary GPUs (RK3588 Mali-G610, Android TV, desktop) render cleanly
+ * with zero geometry tearing or driver quirks.
  */
-public final class DepthMeshRenderer {
-    private static final String TAG = "Lilith4DMesh";
-    private static final int MAX_TEX_W = 3840;
-    private static final int MAX_TEX_H = 2160;
-    private static final int GRID_X = 192;
-    private static final int GRID_Y = 108;
+public final class StationaryPomRenderer {
+    private static final String TAG = "Lilith4DStationary";
+    private static final int MAX_TEX_W = 2560;
+    private static final int MAX_TEX_H = 1440;
 
     private static final String VERT_SRC =
             "#version 300 es\n" +
             "precision highp float;\n" +
-            "layout(location = 0) in vec2 aUv;\n" +
-            "uniform sampler2D uDepthRg8;\n" +
-            "uniform vec2 uCamera;\n" +
-            "uniform float uStrength;\n" +
-            "uniform float uFocus;\n" +
-            "uniform vec2 uTexel;\n" +
-            "uniform vec2 uCoverScale;\n" +
-            "out vec2 vUv;\n" +
-            "out float vStretch;\n" +
-            "float sampleDepth(vec2 uv) {\n" +
-            "  vec2 rg = texture(uDepthRg8, clamp(uv, 0.0, 1.0)).rg;\n" +
-            "  return rg.r + rg.g / 255.0;\n" +
-            "}\n" +
+            "layout(location = 0) in vec2 aPos;\n" +
+            "out vec2 vScreenUv;\n" +
             "void main() {\n" +
-            "  vUv = aUv;\n" +
-            "  float d = sampleDepth(aUv);\n" +
-            "  float dL = sampleDepth(aUv - vec2(uTexel.x, 0.0));\n" +
-            "  float dR = sampleDepth(aUv + vec2(uTexel.x, 0.0));\n" +
-            "  float dU = sampleDepth(aUv - vec2(0.0, uTexel.y));\n" +
-            "  float dD = sampleDepth(aUv + vec2(0.0, uTexel.y));\n" +
-            "  float grad = max(abs(dR - dL), abs(dD - dU));\n" +
-            "  vStretch = smoothstep(0.06, 0.22, grad);\n" +
-            "  float overscan = 1.0 + uStrength * 3.2;\n" +
-            "  vec2 ndc = (aUv * 2.0 - 1.0) * vec2(1.0, -1.0);\n" +
-            "  float relDepth = d - uFocus;\n" +
-            "  vec2 shift = -uCamera * relDepth * uStrength * 4.5;\n" +
-            "  vec2 pos = (ndc * overscan + shift) * uCoverScale;\n" +
-            "  float z = 0.9 - d * 1.8;\n" +
-            "  gl_Position = vec4(pos, z, 1.0);\n" +
+            "  vScreenUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);\n" +
+            "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
             "}\n";
 
     private static final String FRAG_SRC =
             "#version 300 es\n" +
             "precision highp float;\n" +
-            "in vec2 vUv;\n" +
-            "in float vStretch;\n" +
+            "in vec2 vScreenUv;\n" +
             "uniform sampler2D uColor;\n" +
             "uniform sampler2D uDepthRg8;\n" +
-            "uniform vec2 uTexel;\n" +
+            "uniform vec2 uCamera;\n" +
+            "uniform float uStrength;\n" +
+            "uniform float uFocus;\n" +
+            "uniform vec2 uCoverScale;\n" +
             "out vec4 outColor;\n" +
+            "\n" +
             "float sampleDepth(vec2 uv) {\n" +
             "  vec2 rg = texture(uDepthRg8, clamp(uv, 0.0, 1.0)).rg;\n" +
-            "  return rg.r + rg.g / 255.0;\n" +
+            "  return clamp(rg.r + rg.g / 255.0, 0.0, 1.0);\n" +
             "}\n" +
+            "\n" +
             "void main() {\n" +
-            "  vec3 c = texture(uColor, vUv).rgb;\n" +
-            "  if (vStretch > 0.02) {\n" +
-            "    vec3 bgSum = vec3(0.0);\n" +
-            "    float wSum = 0.0;\n" +
-            "    float d0 = sampleDepth(vUv);\n" +
-            "    for (int j = -1; j <= 1; j++) {\n" +
-            "      for (int i = -1; i <= 1; i++) {\n" +
-            "        vec2 o = vUv + vec2(float(i), float(j)) * uTexel * 3.0;\n" +
-            "        float dn = sampleDepth(o);\n" +
-            "        float w = exp(-max(0.0, dn - d0) * 14.0);\n" +
-            "        bgSum += texture(uColor, o).rgb * w;\n" +
-            "        wSum += w;\n" +
+            "  // Aspect-preserving cover mapping + gentle overscan to prevent edge smearing\n" +
+            "  float overscan = 1.0 + uStrength * 2.4;\n" +
+            "  vec2 centered = (vScreenUv - 0.5) / (uCoverScale * overscan) + 0.5;\n" +
+            "  vec2 p = uCamera * uStrength;\n" +
+            "\n" +
+            "  // 8-tap forward raymarch + 3-step binary refinement (Parallax Occlusion Mapping)\n" +
+            "  const int STEPS = 8;\n" +
+            "  float stepH = 1.0 / float(STEPS);\n" +
+            "  vec2 uvLo = centered;\n" +
+            "  vec2 uvHi = centered;\n" +
+            "  float hLo = 1.0;\n" +
+            "  float hHi = 1.0;\n" +
+            "  bool hit = false;\n" +
+            "\n" +
+            "  for (int i = 0; i <= STEPS; i++) {\n" +
+            "    float h = 1.0 - float(i) * stepH;\n" +
+            "    vec2 uv = centered - p * (h - uFocus);\n" +
+            "    float d = sampleDepth(uv);\n" +
+            "    if (d >= h) {\n" +
+            "      hHi = h;\n" +
+            "      uvHi = uv;\n" +
+            "      hit = true;\n" +
+            "      break;\n" +
+            "    }\n" +
+            "    hLo = h;\n" +
+            "    uvLo = uv;\n" +
+            "  }\n" +
+            "\n" +
+            "  vec2 finalUv = uvHi;\n" +
+            "  if (hit) {\n" +
+            "    float lo = hHi;\n" +
+            "    float hi = hLo;\n" +
+            "    for (int b = 0; b < 3; b++) {\n" +
+            "      float mid = 0.5 * (lo + hi);\n" +
+            "      vec2 uvMid = centered - p * (mid - uFocus);\n" +
+            "      if (sampleDepth(uvMid) >= mid) {\n" +
+            "        lo = mid;\n" +
+            "      } else {\n" +
+            "        hi = mid;\n" +
             "      }\n" +
             "    }\n" +
-            "    c = mix(c, bgSum / max(wSum, 1e-4), vStretch * 0.65);\n" +
+            "    finalUv = centered - p * (0.5 * (lo + hi) - uFocus);\n" +
+            "  } else {\n" +
+            "    float d = sampleDepth(centered);\n" +
+            "    finalUv = centered - p * (d - uFocus);\n" +
             "  }\n" +
-            "  outColor = vec4(c, 1.0);\n" +
+            "\n" +
+            "  vec3 col = texture(uColor, clamp(finalUv, 0.001, 0.999)).rgb;\n" +
+            "  outColor = vec4(col, 1.0);\n" +
             "}\n";
 
     private int program = 0;
-    private int vao = 0, vbo = 0, ibo = 0;
-    private int indexCount = 0;
+    private int vao = 0, vbo = 0;
     private int texColor = 0, texDepth = 0;
     private int imgW = 1920, imgH = 1080;
     private int surfaceW = 1920, surfaceH = 1080;
 
-    private int uColorLoc, uDepthLoc, uCameraLoc, uStrengthLoc, uFocusLoc, uTexelLoc, uCoverLoc;
+    private int uColorLoc, uDepthLoc, uCameraLoc, uStrengthLoc, uFocusLoc, uCoverLoc;
 
     public void init() {
+        Log.i(TAG, "GL_RENDERER=" + GLES30.glGetString(GLES30.GL_RENDERER)
+                + " GL_VERSION=" + GLES30.glGetString(GLES30.GL_VERSION));
         program = linkProgram(VERT_SRC, FRAG_SRC);
         uColorLoc = GLES30.glGetUniformLocation(program, "uColor");
         uDepthLoc = GLES30.glGetUniformLocation(program, "uDepthRg8");
         uCameraLoc = GLES30.glGetUniformLocation(program, "uCamera");
         uStrengthLoc = GLES30.glGetUniformLocation(program, "uStrength");
         uFocusLoc = GLES30.glGetUniformLocation(program, "uFocus");
-        uTexelLoc = GLES30.glGetUniformLocation(program, "uTexel");
         uCoverLoc = GLES30.glGetUniformLocation(program, "uCoverScale");
 
-        buildGridMesh();
+        buildFullscreenQuad();
         uploadFallbackTextures();
     }
 
@@ -149,15 +160,17 @@ public final class DepthMeshRenderer {
         if (texDepth != 0) GLES30.glDeleteTextures(1, new int[]{texDepth}, 0);
         texColor = newColor;
         texDepth = newDepth;
-        Log.i(TAG, "Loaded pack " + colorFile.getName() + " (" + imgW + "x" + imgH + ") depth=" + (hasDepth ? "16bit-RG8" : "FALLBACK-FLAT"));
+        Log.i(TAG, "Loaded stationary pack " + colorFile.getName()
+                + " (" + imgW + "x" + imgH + ") depth=" + (hasDepth ? "16bit-RG8" : "FALLBACK-FLAT"));
         return true;
     }
 
     public void draw(float camX, float camY, float strength, float focus) {
-        GLES30.glClearColor(0f, 0f, 0f, 1f);
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT | GLES30.GL_DEPTH_BUFFER_BIT);
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST);
-        GLES30.glDepthFunc(GLES30.GL_LESS);
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+        GLES30.glDisable(GLES30.GL_BLEND);
+        GLES30.glViewport(0, 0, surfaceW, surfaceH);
+        GLES30.glClearColor(0.02f, 0.02f, 0.04f, 1f);
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
 
         float winAsp = (float) surfaceW / (float) Math.max(1, surfaceH);
         float imgAsp = (float) imgW / (float) Math.max(1, imgH);
@@ -176,11 +189,10 @@ public final class DepthMeshRenderer {
         GLES30.glUniform2f(uCameraLoc, camX, camY);
         GLES30.glUniform1f(uStrengthLoc, strength);
         GLES30.glUniform1f(uFocusLoc, focus);
-        GLES30.glUniform2f(uTexelLoc, 1.0f / imgW, 1.0f / imgH);
         GLES30.glUniform2f(uCoverLoc, coverX, coverY);
 
         GLES30.glBindVertexArray(vao);
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
         GLES30.glBindVertexArray(0);
     }
 
@@ -188,36 +200,17 @@ public final class DepthMeshRenderer {
         if (texColor != 0) { GLES30.glDeleteTextures(1, new int[]{texColor}, 0); texColor = 0; }
         if (texDepth != 0) { GLES30.glDeleteTextures(1, new int[]{texDepth}, 0); texDepth = 0; }
         if (vbo != 0) { GLES30.glDeleteBuffers(1, new int[]{vbo}, 0); vbo = 0; }
-        if (ibo != 0) { GLES30.glDeleteBuffers(1, new int[]{ibo}, 0); ibo = 0; }
         if (vao != 0) { GLES30.glDeleteVertexArrays(1, new int[]{vao}, 0); vao = 0; }
         if (program != 0) { GLES30.glDeleteProgram(program); program = 0; }
     }
 
-    private void buildGridMesh() {
-        int vCount = (GRID_X + 1) * (GRID_Y + 1);
-        float[] verts = new float[vCount * 2];
-        int vi = 0;
-        for (int y = 0; y <= GRID_Y; y++) {
-            float fy = (float) y / GRID_Y;
-            for (int x = 0; x <= GRID_X; x++) {
-                verts[vi++] = (float) x / GRID_X;
-                verts[vi++] = fy;
-            }
-        }
-        indexCount = GRID_X * GRID_Y * 6;
-        int[] indices = new int[indexCount];
-        int ii = 0;
-        for (int y = 0; y < GRID_Y; y++) {
-            for (int x = 0; x < GRID_X; x++) {
-                int a = y * (GRID_X + 1) + x;
-                int b = a + 1;
-                int c = a + (GRID_X + 1);
-                int d = c + 1;
-                indices[ii++] = a; indices[ii++] = c; indices[ii++] = b;
-                indices[ii++] = b; indices[ii++] = c; indices[ii++] = d;
-            }
-        }
-
+    private void buildFullscreenQuad() {
+        float[] verts = new float[]{
+                -1f, -1f,
+                 1f, -1f,
+                -1f,  1f,
+                 1f,  1f
+        };
         int[] tmp = new int[1];
         GLES30.glGenVertexArrays(1, tmp, 0);
         vao = tmp[0];
@@ -225,20 +218,13 @@ public final class DepthMeshRenderer {
 
         GLES30.glGenBuffers(1, tmp, 0);
         vbo = tmp[0];
-        FloatBuffer fb = ByteBuffer.allocateDirect(verts.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        FloatBuffer fb = ByteBuffer.allocateDirect(verts.length * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer();
         fb.put(verts).position(0);
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, verts.length * 4, fb, GLES30.GL_STATIC_DRAW);
         GLES30.glEnableVertexAttribArray(0);
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, 0);
-
-        GLES30.glGenBuffers(1, tmp, 0);
-        ibo = tmp[0];
-        IntBuffer ib = ByteBuffer.allocateDirect(indices.length * 4).order(ByteOrder.nativeOrder()).asIntBuffer();
-        ib.put(indices).position(0);
-        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo);
-        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indices.length * 4, ib, GLES30.GL_STATIC_DRAW);
-
         GLES30.glBindVertexArray(0);
     }
 
@@ -246,9 +232,9 @@ public final class DepthMeshRenderer {
         Bitmap c = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888);
         for (int y = 0; y < 64; y++) {
             for (int x = 0; x < 64; x++) {
-                int r = 10 + (y / 4);
-                int g = 8 + (x / 6);
-                int b = 22 + (y / 2);
+                int r = 12 + (y / 4);
+                int g = 10 + (x / 5);
+                int b = 28 + (y / 2);
                 c.setPixel(x, y, 0xFF000000 | (r << 16) | (g << 8) | b);
             }
         }
@@ -298,6 +284,7 @@ public final class DepthMeshRenderer {
         int[] tex = new int[1];
         GLES30.glGenTextures(1, tex, 0);
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0]);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4);
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);

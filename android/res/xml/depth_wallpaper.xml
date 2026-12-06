@@ -2,6 +2,6 @@
 <wallpaper xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/wallpaper_desc"
     android:thumbnail="@mipmap/ic_launcher"
-    android:settingsActivity="org.lilithos.depthwallpaper.DepthSettingsActivity"
+    android:settingsActivity="org.lilithos.depthwallpaper.stationary.StationarySettingsActivity"
     android:supportsMultipleDisplays="true"
     android:showMetadataInPreview="true" />

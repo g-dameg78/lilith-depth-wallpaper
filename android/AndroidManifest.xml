@@ -1,26 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.lilithos.depthwallpaper"
-    android:versionCode="4"
-    android:versionName="1.2.1">
+    package="org.lilithos.depthwallpaper.stationary"
+    android:versionCode="1"
+    android:versionName="1.0.0-stationary">
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
 
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <application
-        android:label="Lilith 4D Wallpaper"
+        android:label="Lilith 4D Stationary"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:supportsRtl="true">
 
         <service
-            android:name=".DepthWallpaperService"
-            android:label="Lilith 4D Depth Parallax"
+            android:name=".StationaryWallpaperService"
+            android:label="Lilith 4D Stationary (Desktop/TV)"
             android:permission="android.permission.BIND_WALLPAPER"
             android:exported="true">
             <intent-filter>
@@ -32,8 +33,8 @@
         </service>
 
         <activity
-            android:name=".DepthSettingsActivity"
-            android:label="Lilith 4D Wallpaper"
+            android:name=".StationarySettingsActivity"
+            android:label="Lilith 4D Stationary"
             android:exported="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <intent-filter>

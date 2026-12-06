@@ -38,8 +38,8 @@ fi
 
 "${BUILD_TOOLS}/apksigner" sign \
   --ks "${KEYSTORE}" --ks-pass pass:android --key-pass pass:android \
-  --out "${OUT}/lilith-depth-wallpaper.apk" "${OUT}/aligned.apk"
+  --out "${OUT}/lilith-depth-stationary.apk" "${OUT}/aligned.apk"
 
-"${BUILD_TOOLS}/apksigner" verify "${OUT}/lilith-depth-wallpaper.apk"
-ls -lh "${OUT}/lilith-depth-wallpaper.apk"
-sha256sum "${OUT}/lilith-depth-wallpaper.apk"
+"${BUILD_TOOLS}/apksigner" verify "${OUT}/lilith-depth-stationary.apk"
+ls -lh "${OUT}/lilith-depth-stationary.apk"
+sha256sum "${OUT}/lilith-depth-stationary.apk"

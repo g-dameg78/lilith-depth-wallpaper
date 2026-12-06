@@ -1,4 +1,4 @@
-package org.lilithos.depthwallpaper;
+package org.lilithos.depthwallpaper.stationary;
 
 import android.app.Activity;
 import android.app.WallpaperManager;
@@ -13,15 +13,16 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Native settings, live pack switcher, and wallpaper picker launcher for Lilith 4D Depth Parallax.
+ * Settings, live pack switcher, and safe static-wallpaper reset for Stationary Screens edition.
  */
-public final class DepthSettingsActivity extends Activity {
+public final class StationarySettingsActivity extends Activity {
     private SharedPreferences prefs;
     private LinearLayout packListContainer;
     private TextView statusText;
@@ -29,7 +30,7 @@ public final class DepthSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        prefs = getSharedPreferences(DepthWallpaperService.PREFS_NAME, MODE_PRIVATE);
+        prefs = getSharedPreferences(StationaryWallpaperService.PREFS_NAME, MODE_PRIVATE);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#0B0D14"));
@@ -37,40 +38,52 @@ public final class DepthSettingsActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(24);
-        root.setPadding(pad, dp(42), pad, pad);
+        root.setPadding(pad, dp(36), pad, pad);
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
-        title.setText("Lilith 4D Depth Wallpaper");
+        title.setText("Lilith 4D Stationary (Desktop / Dual-4K / TV)");
         title.setTextColor(Color.parseColor("#C5A3FF"));
-        title.setTextSize(22f);
+        title.setTextSize(21f);
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("OpenGL ES 3.0 off-axis 16-bit depth mesh.\nPacks: "
-                + DepthWallpaperService.getPackDirectory(this).getAbsolutePath());
+        sub.setText("VOP2-safe fixed <=1920x1080 EGL surface • Fragment 8-Tap POM • Zero-gyro ambient drift.\nPacks: "
+                + StationaryWallpaperService.getPackDirectory(this).getAbsolutePath());
         sub.setTextColor(Color.parseColor("#9B95B2"));
         sub.setTextSize(12f);
         sub.setPadding(0, dp(6), 0, dp(14));
         root.addView(sub);
 
-        addSlider(root, "3D Depth Strength", DepthWallpaperService.KEY_STRENGTH, 0.045f, 0.0f, 0.100f);
-        addSlider(root, "Focus Plane (screen glass)", DepthWallpaperService.KEY_FOCUS, 0.55f, 0.0f, 1.0f);
-        addSlider(root, "Ambient Drift Speed", DepthWallpaperService.KEY_DRIFT, 0.42f, 0.0f, 1.50f);
+        addSlider(root, "3D Depth Strength", StationaryWallpaperService.KEY_STRENGTH, 0.030f, 0.0f, 0.080f);
+        addSlider(root, "Focus Plane (screen glass)", StationaryWallpaperService.KEY_FOCUS, 0.55f, 0.0f, 1.0f);
+        addSlider(root, "Ambient Drift Speed", StationaryWallpaperService.KEY_DRIFT_SPEED, 0.45f, 0.0f, 1.50f);
+        addSlider(root, "Ambient Drift Range", StationaryWallpaperService.KEY_DRIFT_AMP, 0.72f, 0.0f, 1.00f);
 
-        Button applyBtn = makeButton("Set as Live Wallpaper", "#623FA8");
+        Button applyBtn = makeButton("Set as Stationary Live Wallpaper", "#623FA8");
         applyBtn.setOnClickListener(v -> {
             Intent intent = new Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER);
             intent.putExtra(
                     WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                    new ComponentName(this, DepthWallpaperService.class));
+                    new ComponentName(this, StationaryWallpaperService.class));
             startActivity(intent);
         });
         root.addView(applyBtn);
 
+        Button resetBtn = makeButton("Restore Static Wallpaper (Safe Exit)", "#7A2634");
+        resetBtn.setOnClickListener(v -> {
+            try {
+                WallpaperManager.getInstance(this).clear();
+                Toast.makeText(this, "Restored default static wallpaper", Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Toast.makeText(this, "Could not clear wallpaper: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+        root.addView(resetBtn);
+
         TextView packHeader = new TextView(this);
-        packHeader.setText("Available 4D Wallpaper Packs (tap to switch live):");
+        packHeader.setText("Available 4D Wallpaper Packs (tap to switch live, or Auto per-display):");
         packHeader.setTextColor(Color.parseColor("#C5A3FF"));
         packHeader.setTextSize(14f);
         packHeader.setPadding(0, dp(18), 0, dp(6));
@@ -82,8 +95,8 @@ public final class DepthSettingsActivity extends Activity {
 
         Button reloadBtn = makeButton("Rescan Packs", "#2A2540");
         reloadBtn.setOnClickListener(v -> {
-            int gen = prefs.getInt(DepthWallpaperService.KEY_RELOAD_GEN, 0) + 1;
-            prefs.edit().putInt(DepthWallpaperService.KEY_RELOAD_GEN, gen).apply();
+            int gen = prefs.getInt(StationaryWallpaperService.KEY_RELOAD_GEN, 0) + 1;
+            prefs.edit().putInt(StationaryWallpaperService.KEY_RELOAD_GEN, gen).apply();
             refreshPacks();
         });
         root.addView(reloadBtn);
@@ -138,9 +151,21 @@ public final class DepthSettingsActivity extends Activity {
 
     private void refreshPacks() {
         packListContainer.removeAllViews();
-        File dir = DepthWallpaperService.getPackDirectory(this);
-        List<String> packs = DepthWallpaperService.listAvailablePacks(this);
-        String active = prefs.getString(DepthWallpaperService.KEY_ACTIVE_PACK, "");
+        File dir = StationaryWallpaperService.getPackDirectory(this);
+        List<String> packs = StationaryWallpaperService.listAvailablePacks(this);
+        String active = prefs.getString(StationaryWallpaperService.KEY_ACTIVE_PACK, "");
+
+        Button autoBtn = makeButton((active.isEmpty() ? "★ " : "") + "Auto (display_0 / display_1 per monitor)",
+                active.isEmpty() ? "#4F318C" : "#1D1B2C");
+        autoBtn.setOnClickListener(v -> {
+            int gen = prefs.getInt(StationaryWallpaperService.KEY_RELOAD_GEN, 0) + 1;
+            prefs.edit()
+                    .putString(StationaryWallpaperService.KEY_ACTIVE_PACK, "")
+                    .putInt(StationaryWallpaperService.KEY_RELOAD_GEN, gen)
+                    .apply();
+            refreshPacks();
+        });
+        packListContainer.addView(autoBtn);
 
         if (packs.isEmpty()) {
             TextView empty = new TextView(this);
@@ -150,15 +175,15 @@ public final class DepthSettingsActivity extends Activity {
             packListContainer.addView(empty);
         } else {
             for (String stem : packs) {
-                File dFile = DepthWallpaperService.findDepthFile(dir, stem);
-                boolean isSel = stem.equals(active) || (active.isEmpty() && stem.equals("default"));
+                File dFile = StationaryWallpaperService.findDepthFile(dir, stem);
+                boolean isSel = stem.equals(active);
                 String label = (isSel ? "★ " : "") + stem + (dFile != null ? "  [16-bit 4D]" : "  [2D]");
                 Button b = makeButton(label, isSel ? "#4F318C" : "#1D1B2C");
                 b.setOnClickListener(v -> {
-                    int gen = prefs.getInt(DepthWallpaperService.KEY_RELOAD_GEN, 0) + 1;
+                    int gen = prefs.getInt(StationaryWallpaperService.KEY_RELOAD_GEN, 0) + 1;
                     prefs.edit()
-                            .putString(DepthWallpaperService.KEY_ACTIVE_PACK, stem)
-                            .putInt(DepthWallpaperService.KEY_RELOAD_GEN, gen)
+                            .putString(StationaryWallpaperService.KEY_ACTIVE_PACK, stem)
+                            .putInt(StationaryWallpaperService.KEY_RELOAD_GEN, gen)
                             .apply();
                     refreshPacks();
                 });

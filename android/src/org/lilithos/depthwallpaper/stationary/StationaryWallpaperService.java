@@ -1,11 +1,7 @@
-package org.lilithos.depthwallpaper;
+package org.lilithos.depthwallpaper.stationary;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.hardware.Sensor;
-import android.hardware.SensorEvent;
-import android.hardware.SensorEventListener;
-import android.hardware.SensorManager;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
@@ -29,19 +25,28 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Multi-monitor OpenGL ES 3.0 live wallpaper service.
- * Each connected display spawns an independent Engine with its own EGL context and artwork pack.
- * Uses hardware gyroscope/rotation vector when available (phones), and smooth ambient drift +
- * touch/pointer angle-of-view steering on desktops/TVs without a gyroscope.
+ * Stationary-screen OpenGL ES 3.0 live wallpaper service (desktops, dual-4K monitors, TVs, SBCs).
+ *
+ * Key stationary-display engineering guarantees:
+ * 1. Calls SurfaceHolder.setFixedSize(<= 1920x1080) BEFORE EGL surface creation so SBC display
+ *    compositors (e.g., RK3588 VOP2 with 4096px max plane width) never receive Android's wide
+ *    multi-page scrolling virtual canvas (e.g., 5970x3840) that corrupts scanout stride.
+ * 2. Pure ambient breathing drift + mouse/pointer Angle-of-View steering (zero gyroscope assumed).
+ * 3. Phase-synced multi-monitor support with per-display pack lookup (display_0 / display_1).
  */
-public final class DepthWallpaperService extends WallpaperService {
-    private static final String TAG = "Lilith4DService";
-    public static final String PREFS_NAME = "lilith_depth_prefs";
+public final class StationaryWallpaperService extends WallpaperService {
+    private static final String TAG = "Lilith4DStationary";
+    public static final String PREFS_NAME = "lilith_stationary_prefs";
     public static final String KEY_STRENGTH = "strength";
     public static final String KEY_FOCUS = "focus";
-    public static final String KEY_DRIFT = "drift_speed";
+    public static final String KEY_DRIFT_SPEED = "drift_speed";
+    public static final String KEY_DRIFT_AMP = "drift_amp";
     public static final String KEY_ACTIVE_PACK = "active_pack";
     public static final String KEY_RELOAD_GEN = "reload_gen";
+
+    // Fixed EGL render buffer cap: always well below 4096px VOP2 plane limit; hardware-scales cleanly to 4K.
+    private static final int MAX_EGL_W = 1920;
+    private static final int MAX_EGL_H = 1080;
 
     private static boolean isColorImageName(String low) {
         if (low.endsWith(".depth.png") || low.endsWith(".depth_rg8.png") || low.endsWith(".depth_preview8.png")) {
@@ -113,76 +118,85 @@ public final class DepthWallpaperService extends WallpaperService {
 
     @Override
     public Engine onCreateEngine() {
-        return new DepthEngine();
+        return new StationaryEngine();
     }
 
-    private final class DepthEngine extends Engine
-            implements SensorEventListener, SharedPreferences.OnSharedPreferenceChangeListener {
+    private final class StationaryEngine extends Engine
+            implements SharedPreferences.OnSharedPreferenceChangeListener {
 
         private final Object lock = new Object();
         private SurfaceHolder currentHolder = null;
-        private int surfaceW = 1920;
-        private int surfaceH = 1080;
+        private int fixedW = MAX_EGL_W;
+        private int fixedH = MAX_EGL_H;
+        private boolean surfaceReady = false;
         private boolean visible = false;
         private boolean running = false;
-        private boolean needsResize = false;
         private boolean needsReload = true;
         private Thread renderThread = null;
 
         private int displayId = Display.DEFAULT_DISPLAY;
         private int displaySlot = 0;
 
-        // Shared user tuning
-        private volatile float prefStrength = 0.032f;
+        private volatile float prefStrength = 0.030f;
         private volatile float prefFocus = 0.55f;
-        private volatile float prefDriftSpeed = 0.42f;
+        private volatile float prefDriftSpeed = 0.45f;
+        private volatile float prefDriftAmp = 0.72f;
         private volatile String prefActivePack = "";
         private volatile float packStrength = -1f;
         private volatile float packFocus = -1f;
 
-        // Angle-of-view state (gimbal-lock-free gyroscope angular-rate spring integrator)
-        private SensorManager sensorManager;
-        private Sensor gyroSensor;
-        private boolean hasGyro = false;
-        private long lastGyroNs = 0L;
-        private float rawGyroX = 0f, rawGyroY = 0f;
-        private volatile float gyroX = 0f, gyroY = 0f;
-
         private volatile float pointerX = 0f, pointerY = 0f;
         private volatile long lastPointerMs = 0L;
-        private volatile float homeOffset = 0f;
 
         @Override
         public void onCreate(SurfaceHolder surfaceHolder) {
             super.onCreate(surfaceHolder);
             setTouchEventsEnabled(true);
+            setOffsetNotificationsEnabled(false);
+
+            int physW = MAX_EGL_W;
+            int physH = MAX_EGL_H;
             try {
                 Context dc = getDisplayContext();
                 if (dc != null && dc.getDisplay() != null) {
-                    displayId = dc.getDisplay().getDisplayId();
+                    Display d = dc.getDisplay();
+                    displayId = d.getDisplayId();
+                    Display.Mode m = d.getMode();
+                    if (m != null && m.getPhysicalWidth() > 0 && m.getPhysicalHeight() > 0) {
+                        physW = m.getPhysicalWidth();
+                        physH = m.getPhysicalHeight();
+                    }
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "Display lookup failed; using default display 0", t);
+                Log.w(TAG, "Display mode lookup failed; defaulting to 1920x1080", t);
             }
             displaySlot = (displayId == Display.DEFAULT_DISPLAY) ? 0 : 1;
-            Log.i(TAG, "Engine created for displayId=" + displayId + " (slot=" + displaySlot + ")");
+
+            // Clamp physical aspect ratio strictly into <= 1920x1080 (even integers for AFBC/VOP2 safety)
+            float scale = Math.min((float) MAX_EGL_W / Math.max(1, physW),
+                                   (float) MAX_EGL_H / Math.max(1, physH));
+            scale = Math.min(1.0f, scale);
+            fixedW = Math.max(2, (Math.round(physW * scale) / 2) * 2);
+            fixedH = Math.max(2, (Math.round(physH * scale) / 2) * 2);
+
+            try {
+                surfaceHolder.setFixedSize(fixedW, fixedH);
+            } catch (Throwable t) {
+                Log.w(TAG, "setFixedSize in onCreate failed", t);
+            }
+            Log.i(TAG, "Stationary engine created displayId=" + displayId + " slot=" + displaySlot
+                    + " phys=" + physW + "x" + physH + " fixedEGL=" + fixedW + "x" + fixedH);
 
             SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             readPrefs(sp);
             sp.registerOnSharedPreferenceChangeListener(this);
-
-            sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
-            if (sensorManager != null) {
-                gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
-                hasGyro = (gyroSensor != null);
-            }
-            Log.i(TAG, "displayId=" + displayId + " hasGyro=" + hasGyro);
         }
 
         private void readPrefs(SharedPreferences sp) {
-            prefStrength = sp.getFloat(KEY_STRENGTH, 0.032f);
+            prefStrength = sp.getFloat(KEY_STRENGTH, 0.030f);
             prefFocus = sp.getFloat(KEY_FOCUS, 0.55f);
-            prefDriftSpeed = sp.getFloat(KEY_DRIFT, 0.42f);
+            prefDriftSpeed = sp.getFloat(KEY_DRIFT_SPEED, 0.45f);
+            prefDriftAmp = sp.getFloat(KEY_DRIFT_AMP, 0.72f);
             prefActivePack = sp.getString(KEY_ACTIVE_PACK, "");
         }
 
@@ -200,23 +214,38 @@ public final class DepthWallpaperService extends WallpaperService {
         @Override
         public void onSurfaceCreated(SurfaceHolder holder) {
             super.onSurfaceCreated(holder);
+            try {
+                holder.setFixedSize(fixedW, fixedH);
+            } catch (Throwable t) {
+                Log.w(TAG, "setFixedSize in onSurfaceCreated failed", t);
+            }
             synchronized (lock) {
                 currentHolder = holder;
-                running = true;
+                surfaceReady = false;
                 needsReload = true;
-                renderThread = new Thread(this::renderLoop, "Lilith4D-d" + displayId);
-                renderThread.start();
             }
         }
 
         @Override
         public void onSurfaceChanged(SurfaceHolder holder, int format, int width, int height) {
             super.onSurfaceChanged(holder, format, width, height);
+            Log.i(TAG, "onSurfaceChanged displayId=" + displayId + " reported=" + width + "x" + height
+                    + " targetFixed=" + fixedW + "x" + fixedH);
+            if (width > MAX_EGL_W || height > MAX_EGL_H) {
+                // Re-enforce VOP2-safe fixed buffer size whenever Android tries to expand to scrolling width
+                try {
+                    holder.setFixedSize(fixedW, fixedH);
+                } catch (Throwable ignored) {}
+                return;
+            }
             synchronized (lock) {
                 currentHolder = holder;
-                surfaceW = Math.max(1, width);
-                surfaceH = Math.max(1, height);
-                needsResize = true;
+                surfaceReady = true;
+                if (!running) {
+                    running = true;
+                    renderThread = new Thread(this::renderLoop, "Lilith4DStat-d" + displayId);
+                    renderThread.start();
+                }
                 lock.notifyAll();
             }
         }
@@ -228,33 +257,16 @@ public final class DepthWallpaperService extends WallpaperService {
                 visible = isVisible;
                 lock.notifyAll();
             }
-            if (sensorManager != null && gyroSensor != null) {
-                if (isVisible) {
-                    lastGyroNs = 0L;
-                    rawGyroX = 0f;
-                    rawGyroY = 0f;
-                    gyroX = 0f;
-                    gyroY = 0f;
-                    sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
-                } else {
-                    sensorManager.unregisterListener(this);
-                }
-            }
         }
 
         @Override
         public void onTouchEvent(MotionEvent event) {
             if (event == null) return;
-            float w = Math.max(1f, surfaceW);
-            float h = Math.max(1f, surfaceH);
+            float w = Math.max(1f, fixedW);
+            float h = Math.max(1f, fixedH);
             pointerX = Math.max(-1f, Math.min(1f, (event.getX() / w) * 2f - 1f));
             pointerY = Math.max(-1f, Math.min(1f, (event.getY() / h) * 2f - 1f));
             lastPointerMs = SystemClock.uptimeMillis();
-        }
-
-        @Override
-        public void onOffsetsChanged(float xOffset, float yOffset, float xStep, float yStep, int xPx, int yPx) {
-            homeOffset = (xOffset - 0.5f) * 0.4f;
         }
 
         @Override
@@ -266,7 +278,6 @@ public final class DepthWallpaperService extends WallpaperService {
         @Override
         public void onDestroy() {
             super.onDestroy();
-            if (sensorManager != null) sensorManager.unregisterListener(this);
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this);
             stopRenderThread();
         }
@@ -275,6 +286,7 @@ public final class DepthWallpaperService extends WallpaperService {
             Thread t;
             synchronized (lock) {
                 running = false;
+                surfaceReady = false;
                 t = renderThread;
                 renderThread = null;
                 lock.notifyAll();
@@ -288,32 +300,6 @@ public final class DepthWallpaperService extends WallpaperService {
             }
         }
 
-        @Override
-        public void onSensorChanged(SensorEvent event) {
-            if (event.sensor.getType() != Sensor.TYPE_GYROSCOPE) return;
-            if (lastGyroNs == 0L) {
-                lastGyroNs = event.timestamp;
-                return;
-            }
-            float dt = (event.timestamp - lastGyroNs) * 1e-9f;
-            lastGyroNs = event.timestamp;
-            if (dt <= 0f || dt > 0.25f) return;
-
-            // Integrate angular velocity (rad/s) with elastic return-to-center: works at any phone posture, zero gimbal lock.
-            // values[1] = yaw/tilt around vertical Y axis (left/right parallax); values[0] = pitch around X axis (up/down).
-            float decay = (float) Math.exp(-dt * 1.15f);
-            rawGyroX = rawGyroX * decay + event.values[1] * dt * 2.2f;
-            rawGyroY = rawGyroY * decay + event.values[0] * dt * 2.2f;
-            rawGyroX = Math.max(-2.5f, Math.min(2.5f, rawGyroX));
-            rawGyroY = Math.max(-2.5f, Math.min(2.5f, rawGyroY));
-
-            gyroX = (float) Math.tanh(rawGyroX);
-            gyroY = (float) Math.tanh(rawGyroY);
-        }
-
-        @Override
-        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
-
         private File findImageForStem(File dir, String stem) {
             if (stem == null || stem.isEmpty()) return null;
             for (String ext : new String[]{".png", ".jpg", ".jpeg"}) {
@@ -323,18 +309,14 @@ public final class DepthWallpaperService extends WallpaperService {
             return null;
         }
 
-        private void loadDisplayPack(DepthMeshRenderer renderer) {
-            File dir = getPackDirectory(DepthWallpaperService.this);
+        private void loadDisplayPack(StationaryPomRenderer renderer) {
+            File dir = getPackDirectory(StationaryWallpaperService.this);
             List<String> candidates = new ArrayList<>();
-            // Per-display override on multi-monitor desktops takes priority unless user explicitly picked a pack on display 0
-            if (displaySlot == 0 && prefActivePack != null && !prefActivePack.isEmpty()) {
+            if (prefActivePack != null && !prefActivePack.isEmpty()) {
                 candidates.add(prefActivePack);
             }
             candidates.add("display_" + displayId);
             candidates.add("display_" + displaySlot);
-            if (prefActivePack != null && !prefActivePack.isEmpty()) {
-                candidates.add(prefActivePack);
-            }
             candidates.add("default");
 
             File chosenColor = null;
@@ -348,7 +330,7 @@ public final class DepthWallpaperService extends WallpaperService {
                 }
             }
             if (chosenColor == null) {
-                List<String> avail = listAvailablePacks(DepthWallpaperService.this);
+                List<String> avail = listAvailablePacks(StationaryWallpaperService.this);
                 if (!avail.isEmpty()) {
                     chosenStem = avail.get(0);
                     chosenColor = findImageForStem(dir, chosenStem);
@@ -383,7 +365,7 @@ public final class DepthWallpaperService extends WallpaperService {
             EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
             EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
             EGLSurface eglSurface = EGL14.EGL_NO_SURFACE;
-            DepthMeshRenderer renderer = new DepthMeshRenderer();
+            StationaryPomRenderer renderer = new StationaryPomRenderer();
 
             try {
                 eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
@@ -396,8 +378,7 @@ public final class DepthWallpaperService extends WallpaperService {
                         EGL14.EGL_GREEN_SIZE, 8,
                         EGL14.EGL_BLUE_SIZE, 8,
                         EGL14.EGL_ALPHA_SIZE, 8,
-                        EGL14.EGL_DEPTH_SIZE, 16,
-                        EGL14.EGL_RENDERABLE_TYPE, 0x00000040,
+                        EGL14.EGL_RENDERABLE_TYPE, 0x00000040, // EGL_OPENGL_ES3_BIT
                         EGL14.EGL_NONE
                 };
                 EGLConfig[] configs = new EGLConfig[1];
@@ -410,6 +391,7 @@ public final class DepthWallpaperService extends WallpaperService {
                 if (eglContext == EGL14.EGL_NO_CONTEXT) {
                     throw new RuntimeException("eglCreateContext failed");
                 }
+
                 SurfaceHolder holder;
                 synchronized (lock) { holder = currentHolder; }
                 int[] surfAttr = { EGL14.EGL_NONE };
@@ -422,49 +404,57 @@ public final class DepthWallpaperService extends WallpaperService {
                 }
                 EGL14.eglSwapInterval(eglDisplay, 1);
 
+                int[] qW = new int[1];
+                int[] qH = new int[1];
+                EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, qW, 0);
+                EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, qH, 0);
+                Log.i(TAG, "EGL active on displayId=" + displayId + " actualEGL=" + qW[0] + "x" + qH[0]);
+
                 renderer.init();
+                renderer.resize(Math.max(1, qW[0]), Math.max(1, qH[0]));
+
                 float camX = 0f, camY = 0f;
                 long tStart = SystemClock.uptimeMillis();
+                int lastW = qW[0], lastH = qH[0];
 
                 while (true) {
-                    boolean doResize, doReload;
-                    int w, h;
+                    boolean doReload;
                     synchronized (lock) {
-                        while (running && !visible && !needsReload) {
+                        while (running && (!visible || !surfaceReady) && !needsReload) {
                             try { lock.wait(500); } catch (InterruptedException ignored) {}
                         }
                         if (!running) break;
-                        doResize = needsResize;
-                        needsResize = false;
                         doReload = needsReload;
                         needsReload = false;
-                        w = surfaceW;
-                        h = surfaceH;
                     }
 
-                    if (doResize) renderer.resize(w, h);
                     if (doReload) loadDisplayPack(renderer);
+
+                    EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, qW, 0);
+                    EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, qH, 0);
+                    if (qW[0] > 0 && qH[0] > 0 && (qW[0] != lastW || qH[0] != lastH)) {
+                        lastW = qW[0];
+                        lastH = qH[0];
+                        renderer.resize(lastW, lastH);
+                        Log.i(TAG, "EGL resized displayId=" + displayId + " -> " + lastW + "x" + lastH);
+                    }
 
                     long now = SystemClock.uptimeMillis();
                     float sec = (now - tStart) * 0.001f * prefDriftSpeed;
-                    float phase = displaySlot * 0.65f;
-                    float dx = (float) Math.sin(sec * 0.72f + phase) * 0.62f;
-                    float dy = (float) Math.sin(sec * 1.12f + 0.7f + phase) * 0.36f;
+                    float phase = displaySlot * 0.85f;
+                    float amp = prefDriftAmp;
+                    float dx = (float) Math.sin(sec * 0.72f + phase) * amp;
+                    float dy = (float) Math.sin(sec * 1.08f + 0.7f + phase) * (amp * 0.55f);
 
-                    float tx, ty;
-                    if (hasGyro) {
-                        tx = gyroX + homeOffset * 0.5f;
-                        ty = gyroY;
-                    } else {
-                        long idleMs = now - lastPointerMs;
-                        float idleFade = Math.max(0f, Math.min(1f, (idleMs - 2000f) / 3000f));
-                        tx = pointerX * (1f - 0.65f * idleFade) + dx * (0.30f + 0.70f * idleFade) + homeOffset;
-                        ty = pointerY * (1f - 0.65f * idleFade) + dy * (0.30f + 0.70f * idleFade);
-                    }
-                    camX += (tx - camX) * 0.08f;
-                    camY += (ty - camY) * 0.08f;
+                    long idleMs = now - lastPointerMs;
+                    float idleFade = Math.max(0f, Math.min(1f, (idleMs - 2500f) / 3000f));
+                    float tx = pointerX * (1f - 0.75f * idleFade) + dx * (0.25f + 0.75f * idleFade);
+                    float ty = pointerY * (1f - 0.75f * idleFade) + dy * (0.25f + 0.75f * idleFade);
 
-                    float strength = prefStrength > 0f ? prefStrength : (packStrength > 0f ? packStrength : 0.032f);
+                    camX += (tx - camX) * 0.06f;
+                    camY += (ty - camY) * 0.06f;
+
+                    float strength = prefStrength > 0f ? prefStrength : (packStrength > 0f ? packStrength : 0.030f);
                     float focus = prefFocus >= 0f ? prefFocus : (packFocus >= 0f ? packFocus : 0.55f);
 
                     renderer.draw(camX, camY, strength, focus);
@@ -472,7 +462,7 @@ public final class DepthWallpaperService extends WallpaperService {
                     SystemClock.sleep(16);
                 }
             } catch (Throwable t) {
-                Log.e(TAG, "Render loop error on displayId=" + displayId, t);
+                Log.e(TAG, "Stationary render loop error on displayId=" + displayId, t);
             } finally {
                 try { renderer.release(); } catch (Throwable ignored) {}
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
