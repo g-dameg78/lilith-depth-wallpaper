@@ -34,6 +34,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    if hasattr(pillow_heif, "register_avif_opener"):
+        pillow_heif.register_avif_opener()
+    HAS_PILLOW_HEIF = True
+except Exception:
+    HAS_PILLOW_HEIF = False
 from scipy.ndimage import (
     binary_closing,
     gaussian_filter,
@@ -46,6 +54,7 @@ import subprocess
 import tempfile
 
 RAW_EXTS = {".rw2", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".raf"}
+HEIF_EXTS = {".heic", ".heif", ".hif", ".avif"}
 
 DEFAULT_MODEL = "depth_anything_3_mono_large.safetensors"
 
@@ -289,10 +298,11 @@ def fuse_tiled_span(
 
 
 def load_camera_image(src: Path, max_dim: int = 3840) -> Image.Image:
-    """Load JPG/PNG/WebP or camera RAW (via darktable-cli if present), apply EXIF orientation, and cap size."""
+    """Load JPG/PNG/WebP/HEIC/HEIF/AVIF or camera RAW (via darktable-cli), apply EXIF orientation, and cap size."""
     tmp_out = None
     try:
-        if src.suffix.lower() in RAW_EXTS:
+        ext = src.suffix.lower()
+        if ext in RAW_EXTS:
             dt = shutil.which("darktable-cli")
             if not dt:
                 raise RuntimeError(f"RAW file {src.name} requires darktable-cli in PATH")
@@ -301,6 +311,16 @@ def load_camera_image(src: Path, max_dim: int = 3840) -> Image.Image:
             os.unlink(tmp_name)
             tmp_out = Path(tmp_name)
             subprocess.run([dt, str(src), str(tmp_out)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            im = Image.open(tmp_out)
+        elif ext in HEIF_EXTS and not HAS_PILLOW_HEIF:
+            conv = shutil.which("heif-convert") or shutil.which("magick")
+            if not conv:
+                raise RuntimeError(f"HEIC/HEIF file {src.name} requires pillow-heif, heif-convert, or ImageMagick")
+            fd, tmp_name = tempfile.mkstemp(suffix=".png", prefix="lilith-heic-")
+            os.close(fd)
+            tmp_out = Path(tmp_name)
+            cmd = [conv, str(src), str(tmp_out)] if conv.endswith("heif-convert") else [conv, str(src), "-auto-orient", str(tmp_out)]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             im = Image.open(tmp_out)
         else:
             im = Image.open(src)
