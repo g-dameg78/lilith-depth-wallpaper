@@ -24,6 +24,9 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Multi-monitor OpenGL ES 3.0 live wallpaper service.
@@ -37,23 +40,56 @@ public final class DepthWallpaperService extends WallpaperService {
     public static final String KEY_STRENGTH = "strength";
     public static final String KEY_FOCUS = "focus";
     public static final String KEY_DRIFT = "drift_speed";
+    public static final String KEY_ACTIVE_PACK = "active_pack";
     public static final String KEY_RELOAD_GEN = "reload_gen";
+
+    private static boolean hasImagePacks(File dir) {
+        if (dir == null || !dir.isDirectory() || !dir.canRead()) return false;
+        File[] files = dir.listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (!f.isFile() || !f.canRead()) continue;
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg")) return true;
+        }
+        return false;
+    }
 
     public static File getPackDirectory(Context ctx) {
         File ext = Environment.getExternalStorageDirectory();
-        File primary = new File(ext, "Lilith4D");
-        if (primary.isDirectory() && primary.canRead()) {
-            File[] items = primary.listFiles();
-            if (items != null && items.length > 0) return primary;
-        }
+        File shared = new File(ext, "Lilith4D");
+        if (hasImagePacks(shared)) return shared;
         if (ctx != null) {
             File appPacks = ctx.getExternalFilesDir("packs");
+            if (hasImagePacks(appPacks)) return appPacks;
             if (appPacks != null) {
                 if (!appPacks.exists()) appPacks.mkdirs();
                 return appPacks;
             }
         }
-        return primary;
+        return shared;
+    }
+
+    public static List<String> listAvailablePacks(Context ctx) {
+        File dir = getPackDirectory(ctx);
+        List<String> stems = new ArrayList<>();
+        if (dir == null || !dir.isDirectory()) return stems;
+        File[] files = dir.listFiles();
+        if (files == null) return stems;
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String n = f.getName();
+            String low = n.toLowerCase();
+            if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")) {
+                int dot = n.lastIndexOf('.');
+                if (dot > 0) {
+                    String stem = n.substring(0, dot);
+                    if (!stems.contains(stem)) stems.add(stem);
+                }
+            }
+        }
+        Collections.sort(stems);
+        return stems;
     }
 
     @Override
@@ -78,9 +114,10 @@ public final class DepthWallpaperService extends WallpaperService {
         private int displaySlot = 0;
 
         // Shared user tuning
-        private volatile float prefStrength = 0.030f;
+        private volatile float prefStrength = 0.032f;
         private volatile float prefFocus = 0.55f;
         private volatile float prefDriftSpeed = 0.42f;
+        private volatile String prefActivePack = "";
         private volatile float packStrength = -1f;
         private volatile float packFocus = -1f;
 
@@ -129,15 +166,16 @@ public final class DepthWallpaperService extends WallpaperService {
         }
 
         private void readPrefs(SharedPreferences sp) {
-            prefStrength = sp.getFloat(KEY_STRENGTH, 0.030f);
+            prefStrength = sp.getFloat(KEY_STRENGTH, 0.032f);
             prefFocus = sp.getFloat(KEY_FOCUS, 0.55f);
             prefDriftSpeed = sp.getFloat(KEY_DRIFT, 0.42f);
+            prefActivePack = sp.getString(KEY_ACTIVE_PACK, "");
         }
 
         @Override
         public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
             readPrefs(sp);
-            if (KEY_RELOAD_GEN.equals(key)) {
+            if (KEY_RELOAD_GEN.equals(key) || KEY_ACTIVE_PACK.equals(key)) {
                 synchronized (lock) {
                     needsReload = true;
                     lock.notifyAll();
@@ -247,12 +285,11 @@ public final class DepthWallpaperService extends WallpaperService {
                 basePitch = pitch;
                 baseRoll = roll;
             }
-            // Gently re-center baseline so posture changes don't pin tilt at the edge
             basePitch += (pitch - basePitch) * 0.004f;
             baseRoll += (roll - baseRoll) * 0.004f;
 
-            float nx = (roll - baseRoll) / 0.45f;
-            float ny = (pitch - basePitch) / 0.45f;
+            float nx = (roll - baseRoll) / 0.40f;
+            float ny = (pitch - basePitch) / 0.40f;
             gyroX = Math.max(-1f, Math.min(1f, nx));
             gyroY = Math.max(-1f, Math.min(1f, ny));
         }
@@ -260,27 +297,44 @@ public final class DepthWallpaperService extends WallpaperService {
         @Override
         public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
+        private File findImageForStem(File dir, String stem) {
+            if (stem == null || stem.isEmpty()) return null;
+            for (String ext : new String[]{".png", ".jpg", ".jpeg"}) {
+                File f = new File(dir, stem + ext);
+                if (f.isFile() && f.canRead()) return f;
+            }
+            return null;
+        }
+
         private void loadDisplayPack(DepthMeshRenderer renderer) {
             File dir = getPackDirectory(DepthWallpaperService.this);
-            String[] stems = new String[]{
-                    "display_" + displayId,
-                    "display_" + displaySlot,
-                    "default"
-            };
+            List<String> candidates = new ArrayList<>();
+            // Per-display override on multi-monitor desktops takes priority unless user explicitly picked a pack on display 0
+            if (displaySlot == 0 && prefActivePack != null && !prefActivePack.isEmpty()) {
+                candidates.add(prefActivePack);
+            }
+            candidates.add("display_" + displayId);
+            candidates.add("display_" + displaySlot);
+            if (prefActivePack != null && !prefActivePack.isEmpty()) {
+                candidates.add(prefActivePack);
+            }
+            candidates.add("default");
+
             File chosenColor = null;
             String chosenStem = null;
-            for (String stem : stems) {
-                File png = new File(dir, stem + ".png");
-                if (png.isFile()) {
-                    chosenColor = png;
+            for (String stem : candidates) {
+                File f = findImageForStem(dir, stem);
+                if (f != null) {
+                    chosenColor = f;
                     chosenStem = stem;
                     break;
                 }
-                File jpg = new File(dir, stem + ".jpg");
-                if (jpg.isFile()) {
-                    chosenColor = jpg;
-                    chosenStem = stem;
-                    break;
+            }
+            if (chosenColor == null) {
+                List<String> avail = listAvailablePacks(DepthWallpaperService.this);
+                if (!avail.isEmpty()) {
+                    chosenStem = avail.get(0);
+                    chosenColor = findImageForStem(dir, chosenStem);
                 }
             }
             if (chosenColor == null) {
@@ -293,7 +347,6 @@ public final class DepthWallpaperService extends WallpaperService {
             }
             renderer.loadPack(chosenColor, depthRg8);
 
-            // Optional per-pack strength/focus defaults from <stem>.parallax.json
             packStrength = -1f;
             packFocus = -1f;
             File metaFile = new File(dir, chosenStem + ".parallax.json");
@@ -330,7 +383,7 @@ public final class DepthWallpaperService extends WallpaperService {
                         EGL14.EGL_BLUE_SIZE, 8,
                         EGL14.EGL_ALPHA_SIZE, 8,
                         EGL14.EGL_DEPTH_SIZE, 16,
-                        EGL14.EGL_RENDERABLE_TYPE, 0x00000040, // EGL_OPENGL_ES3_BIT_KHR
+                        EGL14.EGL_RENDERABLE_TYPE, 0x00000040,
                         EGL14.EGL_NONE
                 };
                 EGLConfig[] configs = new EGLConfig[1];
@@ -380,7 +433,6 @@ public final class DepthWallpaperService extends WallpaperService {
 
                     long now = SystemClock.uptimeMillis();
                     float sec = (now - tStart) * 0.001f * prefDriftSpeed;
-                    // Phase-offset secondary displays slightly so dual monitors breathe harmoniously
                     float phase = displaySlot * 0.65f;
                     float dx = (float) Math.sin(sec * 0.72f + phase) * 0.62f;
                     float dy = (float) Math.sin(sec * 1.12f + 0.7f + phase) * 0.36f;
@@ -395,16 +447,14 @@ public final class DepthWallpaperService extends WallpaperService {
                         tx = pointerX * (1f - 0.65f * idleFade) + dx * (0.30f + 0.70f * idleFade) + homeOffset;
                         ty = pointerY * (1f - 0.65f * idleFade) + dy * (0.30f + 0.70f * idleFade);
                     }
-                    camX += (tx - camX) * 0.07f;
-                    camY += (ty - camY) * 0.07f;
+                    camX += (tx - camX) * 0.08f;
+                    camY += (ty - camY) * 0.08f;
 
-                    float strength = prefStrength > 0f ? prefStrength : (packStrength > 0f ? packStrength : 0.030f);
+                    float strength = prefStrength > 0f ? prefStrength : (packStrength > 0f ? packStrength : 0.032f);
                     float focus = prefFocus >= 0f ? prefFocus : (packFocus >= 0f ? packFocus : 0.55f);
 
                     renderer.draw(camX, camY, strength, focus);
                     EGL14.eglSwapBuffers(eglDisplay, eglSurface);
-
-                    // Target ~45–60 fps gently without spinning CPU when vsync returns early
                     SystemClock.sleep(16);
                 }
             } catch (Throwable t) {
